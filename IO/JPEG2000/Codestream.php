@@ -1,0 +1,622 @@
+<?php
+/*
+  IO_JPEG2000_Codestream class
+  (c) 2026/11/27- yoya@awm.jp
+  ref) ITU-T T.800 | ISO/IEC 15444-1 Annex A (Codestream syntax)
+*/
+
+if (is_readable('vendor/autoload.php')) {
+    require_once 'vendor/autoload.php';
+} else {
+    require_once 'IO/Bit.php';
+}
+require_once dirname(__FILE__).'/Exception.php';
+
+class IO_JPEG2000_Codestream {
+    var $mainHeader = array();  // markers from SOC to the first SOT
+    var $tileParts = array();   // array('offset' =>, 'markers' => array(SOT, ..., SOD), 'data' => bitstream)
+    var $eoc = false;           // EOC exists
+    var $trailing = '';         // data after EOC (or unparsable data)
+    var $warnings = array();
+    var $_offset = 0;           // offset of the codestream in the parsed file
+
+    const SOC = 0xFF4F;
+    const SIZ = 0xFF51;
+    const SOT = 0xFF90;
+    const SOD = 0xFF93;
+    const EOC = 0xFFD9;
+    static $markerName = array(
+        0xFF4F => 'SOC', 0xFF51 => 'SIZ', 0xFF52 => 'COD', 0xFF53 => 'COC',
+        0xFF5C => 'QCD', 0xFF5D => 'QCC', 0xFF5E => 'RGN', 0xFF5F => 'POC',
+        0xFF55 => 'TLM', 0xFF57 => 'PLM', 0xFF58 => 'PLT', 0xFF60 => 'PPM',
+        0xFF61 => 'PPT', 0xFF63 => 'CRG', 0xFF64 => 'COM', 0xFF90 => 'SOT',
+        0xFF91 => 'SOP', 0xFF92 => 'EPH', 0xFF93 => 'SOD', 0xFFD9 => 'EOC',
+        // Part 2, Part 15
+        0xFF50 => 'CAP', 0xFF59 => 'CPF', 0xFF72 => 'DFS', 0xFF73 => 'ADS',
+        0xFF74 => 'MCT', 0xFF75 => 'MCC', 0xFF76 => 'NLT', 0xFF77 => 'MCO',
+        0xFF78 => 'CBD', 0xFF79 => 'ATK',
+    );
+    static $progressionName = array(0 => 'LRCP', 1 => 'RLCP', 2 => 'RPCL', 3 => 'PCRL', 4 => 'CPRL');
+    static $quantizationName = array(0 => 'none', 1 => 'scalar derived', 2 => 'scalar expounded');
+
+    static function markerName($marker) {
+        return isset(self::$markerName[$marker]) ? self::$markerName[$marker] : sprintf('0x%04X', $marker);
+    }
+    // markers without a marker segment (no length field)
+    static function hasNoSegment($marker) {
+        return in_array($marker, array(self::SOC, self::SOD, self::EOC, 0xFF92), true) ||
+            (($marker >= 0xFF30) && ($marker <= 0xFF3F));
+    }
+
+    /*
+     * parse
+     *   $offset: offset of $data in the file (for dump)
+     */
+    function parse($data, $offset = 0) {
+        $this->_offset = $offset;
+        $this->mainHeader = array();
+        $this->tileParts = array();
+        $this->eoc = false;
+        $this->trailing = '';
+        $this->warnings = array();
+        $bit = new IO_Bit();
+        $bit->input($data);
+        $length = strlen($data);
+        if (($length < 4) || ($bit->getUI16BE() !== self::SOC)) {
+            throw new IO_JPEG2000_Exception("Not JPEG 2000 codestream (no SOC marker)");
+        }
+        $bit->setOffset(0, 0);
+        // main header
+        while (true) {
+            list($pos, $dummy) = $bit->getOffset();
+            if ($pos + 2 > $length) {
+                $this->warnings[] = "codestream ends in the main header";
+                return;
+            }
+            $marker = $bit->getUI16BE();
+            if ($marker === self::SOT) {
+                $bit->setOffset($pos, 0);
+                break;
+            }
+            $bit->setOffset($pos, 0);
+            if ($marker === self::EOC) {
+                break;
+            }
+            $this->mainHeader[] = $this->parseMarker($bit);
+        }
+        // tile-parts
+        while (true) {
+            list($pos, $dummy) = $bit->getOffset();
+            if ($pos + 2 > $length) {
+                if ($pos < $length) {
+                    $this->trailing = substr($data, $pos);
+                }
+                $this->warnings[] = "no EOC marker";
+                return;
+            }
+            $marker = $bit->getUI16BE();
+            if ($marker === self::EOC) {
+                $this->eoc = true;
+                $this->trailing = substr($data, $pos + 2);
+                return;
+            }
+            if ($marker !== self::SOT) {
+                $this->warnings[] = sprintf("unexpected marker 0x%04X at offset:%d", $marker, $offset + $pos);
+                $this->trailing = substr($data, $pos);
+                return;
+            }
+            $bit->setOffset($pos, 0);
+            try {
+                $this->tileParts[] = $this->parseTilePart($bit, $data);
+            } catch (Exception $e) {  // IO_JPEG2000_Exception, IO_Bit_Exception
+                $this->warnings[] = "tile-part at offset:".($offset + $pos)." broken (".$e->getMessage().")";
+                $this->trailing = substr($data, $pos);
+                return;
+            }
+        }
+    }
+    function parseMarker($bit) {
+        list($pos, $dummy) = $bit->getOffset();
+        $marker = $bit->getUI16BE();
+        $m = array('marker' => $marker, 'name' => self::markerName($marker),
+                   'offset' => $this->_offset + $pos, 'data' => null, 'fields' => null);
+        if (self::hasNoSegment($marker)) {
+            return $m;
+        }
+        $len = $bit->getUI16BE();
+        if ($len < 2) {
+            throw new IO_JPEG2000_Exception("{$m['name']} marker length:$len too short");
+        }
+        $m['data'] = $bit->getData($len - 2);
+        try {
+            $m['fields'] = $this->parseFields($marker, $m['data']);
+        } catch (Exception $e) {
+            $this->warnings[] = "{$m['name']} at offset:{$m['offset']} ".$e->getMessage();
+        }
+        return $m;
+    }
+    function parseTilePart($bit, $data) {
+        list($sotPos, $dummy) = $bit->getOffset();
+        $tilePart = array('offset' => $this->_offset + $sotPos, 'markers' => array(), 'data' => '');
+        $sot = $this->parseMarker($bit);
+        if (is_null($sot['fields'])) {
+            throw new IO_JPEG2000_Exception("SOT broken");
+        }
+        $tilePart['markers'][] = $sot;
+        while (true) {
+            $m = $this->parseMarker($bit);
+            $tilePart['markers'][] = $m;
+            if ($m['marker'] === self::SOD) {
+                break;
+            }
+            if ($m['marker'] === self::EOC) {
+                throw new IO_JPEG2000_Exception("EOC in tile-part header");
+            }
+        }
+        list($dataPos, $dummy) = $bit->getOffset();
+        $length = strlen($data);
+        $psot = $sot['fields']['Psot'];
+        if ($psot === 0) {  // until EOC
+            $end = (substr($data, -2) === "\xFF\xD9") ? $length - 2 : $length;
+        } else {
+            $end = $sotPos + $psot;
+            if ($end > $length) {
+                $this->warnings[] = "tile-part at offset:{$tilePart['offset']} truncated (Psot:$psot)";
+                $end = $length;
+            }
+        }
+        if ($end < $dataPos) {
+            throw new IO_JPEG2000_Exception("Psot:$psot shorter than the tile-part header");
+        }
+        $tilePart['data'] = substr($data, $dataPos, $end - $dataPos);
+        $bit->setOffset($end, 0);
+        return $tilePart;
+    }
+    /*
+     * marker segment fields (marker length excluded)
+     */
+    function getCsiz() {
+        $siz = $this->getMarker('SIZ');
+        if (is_null($siz) || is_null($siz['fields'])) {
+            return 0;
+        }
+        return $siz['fields']['Csiz'];
+    }
+    function parseFields($marker, $data) {
+        $bit = new IO_Bit();
+        $bit->input($data);
+        $compBytes = ($this->getCsiz() < 257) ? 1 : 2;
+        $getComp = function() use ($bit, $compBytes) {
+            return ($compBytes === 1) ? $bit->getUI8() : $bit->getUI16BE();
+        };
+        $f = array();
+        switch (self::markerName($marker)) {
+        case 'SIZ':
+            foreach (array('Rsiz' => 2, 'Xsiz' => 4, 'Ysiz' => 4, 'XOsiz' => 4, 'YOsiz' => 4,
+                           'XTsiz' => 4, 'YTsiz' => 4, 'XTOsiz' => 4, 'YTOsiz' => 4, 'Csiz' => 2) as $name => $size) {
+                $f[$name] = ($size === 2) ? $bit->getUI16BE() : $bit->getUI32BE();
+            }
+            $f['Components'] = array();
+            for ($i = 0; $i < $f['Csiz']; $i++) {
+                $f['Components'][] = array('Ssiz' => $bit->getUI8(), 'XRsiz' => $bit->getUI8(), 'YRsiz' => $bit->getUI8());
+            }
+            break;
+        case 'COD':
+            $f['Scod'] = $bit->getUI8();
+            $f['ProgressionOrder'] = $bit->getUI8();
+            $f['Layers'] = $bit->getUI16BE();
+            $f['MCT'] = $bit->getUI8();
+            $f += $this->parseSPcod($bit, $f['Scod']);
+            break;
+        case 'COC':
+            $f['Ccoc'] = $getComp();
+            $f['Scoc'] = $bit->getUI8();
+            $f += $this->parseSPcod($bit, $f['Scoc']);
+            break;
+        case 'QCD':
+            $f += $this->parseQuantization($bit, strlen($data));
+            break;
+        case 'QCC':
+            $f['Cqcc'] = $getComp();
+            list($pos, $dummy) = $bit->getOffset();
+            $f += $this->parseQuantization($bit, strlen($data) - $pos);
+            break;
+        case 'RGN':
+            $f['Crgn'] = $getComp();
+            $f['Srgn'] = $bit->getUI8();
+            $f['SPrgn'] = $bit->getUI8();
+            break;
+        case 'POC':
+            $f['Changes'] = array();
+            while ($bit->hasNextData(1)) {
+                $f['Changes'][] = array(
+                    'RSpoc' => $bit->getUI8(), 'CSpoc' => $getComp(), 'LYEpoc' => $bit->getUI16BE(),
+                    'REpoc' => $bit->getUI8(), 'CEpoc' => $getComp(), 'Ppoc' => $bit->getUI8());
+            }
+            break;
+        case 'TLM':
+            $f['Ztlm'] = $bit->getUI8();
+            $f['Stlm'] = $bit->getUI8();
+            $st = ($f['Stlm'] >> 4) & 3;
+            $sp = ($f['Stlm'] >> 6) & 1;
+            $f['TileParts'] = array();
+            while ($bit->hasNextData(1)) {
+                $ttlm = ($st === 0) ? null : (($st === 1) ? $bit->getUI8() : $bit->getUI16BE());
+                $ptlm = $sp ? $bit->getUI32BE() : $bit->getUI16BE();
+                $f['TileParts'][] = array('Ttlm' => $ttlm, 'Ptlm' => $ptlm);
+            }
+            break;
+        case 'CRG':
+            $f['Components'] = array();
+            while ($bit->hasNextData(1)) {
+                $f['Components'][] = array('Xcrg' => $bit->getUI16BE(), 'Ycrg' => $bit->getUI16BE());
+            }
+            break;
+        case 'COM':
+            $f['Rcom'] = $bit->getUI16BE();
+            $f['Ccom'] = $bit->getData(strlen($data) - 2);
+            break;
+        case 'SOT':
+            $f['Isot'] = $bit->getUI16BE();
+            $f['Psot'] = $bit->getUI32BE();
+            $f['TPsot'] = $bit->getUI8();
+            $f['TNsot'] = $bit->getUI8();
+            break;
+        case 'CAP':
+            $f['Pcap'] = $bit->getUI32BE();
+            $f['Ccap'] = array();
+            while ($bit->hasNextData(2)) {
+                $f['Ccap'][] = $bit->getUI16BE();
+            }
+            break;
+        default:
+            return null;
+        }
+        if ($bit->hasNextData(1)) {
+            list($pos, $dummy) = $bit->getOffset();
+            throw new IO_JPEG2000_Exception("has ".(strlen($data) - $pos)." extra bytes");
+        }
+        return $f;
+    }
+    function parseSPcod($bit, $s) {
+        $f = array(
+            'Levels' => $bit->getUI8(),
+            'xcb' => $bit->getUI8(),
+            'ycb' => $bit->getUI8(),
+            'CodeBlockStyle' => $bit->getUI8(),
+            'Transformation' => $bit->getUI8(),
+        );
+        if ($s & 1) {  // user defined precincts
+            $f['PrecinctSizes'] = array();
+            for ($i = 0; $i <= $f['Levels']; $i++) {
+                $pp = $bit->getUI8();
+                $f['PrecinctSizes'][] = array('PPx' => $pp & 0x0F, 'PPy' => $pp >> 4);
+            }
+        }
+        return $f;
+    }
+    function parseQuantization($bit, $length) {
+        $s = $bit->getUI8();
+        $f = array('Style' => $s & 0x1F, 'GuardBits' => $s >> 5, 'StepSizes' => array());
+        if ($f['Style'] === 0) {
+            for ($i = 1; $i < $length; $i++) {
+                $f['StepSizes'][] = array('Exponent' => $bit->getUI8() >> 3);
+            }
+        } else {
+            for ($i = 1; $i + 1 < $length; $i += 2) {
+                $v = $bit->getUI16BE();
+                $f['StepSizes'][] = array('Exponent' => $v >> 11, 'Mantissa' => $v & 0x7FF);
+            }
+        }
+        return $f;
+    }
+
+    /*
+     * build marker segment data from fields (marker length excluded)
+     */
+    function buildFields($marker, $f) {
+        $bit = new IO_Bit();
+        $compBytes = ($this->getCsiz() < 257) ? 1 : 2;
+        $putComp = function($v) use ($bit, $compBytes) {
+            return ($compBytes === 1) ? $bit->putUI8($v) : $bit->putUI16BE($v);
+        };
+        $name = self::markerName($marker);
+        switch ($name) {
+        case 'SIZ':
+            foreach (array('Rsiz' => 2, 'Xsiz' => 4, 'Ysiz' => 4, 'XOsiz' => 4, 'YOsiz' => 4,
+                           'XTsiz' => 4, 'YTsiz' => 4, 'XTOsiz' => 4, 'YTOsiz' => 4) as $n => $size) {
+                ($size === 2) ? $bit->putUI16BE($f[$n]) : $bit->putUI32BE($f[$n]);
+            }
+            $bit->putUI16BE(count($f['Components']));
+            foreach ($f['Components'] as $c) {
+                $bit->putUI8($c['Ssiz']);
+                $bit->putUI8($c['XRsiz']);
+                $bit->putUI8($c['YRsiz']);
+            }
+            break;
+        case 'COD':
+            $bit->putUI8($f['Scod']);
+            $bit->putUI8($f['ProgressionOrder']);
+            $bit->putUI16BE($f['Layers']);
+            $bit->putUI8($f['MCT']);
+            $this->buildSPcod($bit, $f, $f['Scod']);
+            break;
+        case 'COC':
+            $putComp($f['Ccoc']);
+            $bit->putUI8($f['Scoc']);
+            $this->buildSPcod($bit, $f, $f['Scoc']);
+            break;
+        case 'QCD':
+            $this->buildQuantization($bit, $f);
+            break;
+        case 'QCC':
+            $putComp($f['Cqcc']);
+            $this->buildQuantization($bit, $f);
+            break;
+        case 'RGN':
+            $putComp($f['Crgn']);
+            $bit->putUI8($f['Srgn']);
+            $bit->putUI8($f['SPrgn']);
+            break;
+        case 'COM':
+            $bit->putUI16BE($f['Rcom']);
+            $bit->putData($f['Ccom']);
+            break;
+        case 'SOT':
+            $bit->putUI16BE($f['Isot']);
+            $bit->putUI32BE($f['Psot']);
+            $bit->putUI8($f['TPsot']);
+            $bit->putUI8($f['TNsot']);
+            break;
+        default:
+            throw new IO_JPEG2000_Exception("can not build $name marker from fields");
+        }
+        return $bit->output();
+    }
+    function buildSPcod($bit, $f, $s) {
+        $bit->putUI8($f['Levels']);
+        $bit->putUI8($f['xcb']);
+        $bit->putUI8($f['ycb']);
+        $bit->putUI8($f['CodeBlockStyle']);
+        $bit->putUI8($f['Transformation']);
+        if ($s & 1) {
+            foreach ($f['PrecinctSizes'] as $pp) {
+                $bit->putUI8(($pp['PPy'] << 4) | $pp['PPx']);
+            }
+        }
+    }
+    function buildQuantization($bit, $f) {
+        $bit->putUI8(($f['GuardBits'] << 5) | $f['Style']);
+        foreach ($f['StepSizes'] as $step) {
+            if ($f['Style'] === 0) {
+                $bit->putUI8($step['Exponent'] << 3);
+            } else {
+                $bit->putUI16BE(($step['Exponent'] << 11) | $step['Mantissa']);
+            }
+        }
+    }
+    function buildMarker($m) {
+        $data = pack('n', $m['marker']);
+        if (self::hasNoSegment($m['marker'])) {
+            return $data;
+        }
+        $payload = is_null($m['data']) ? $this->buildFields($m['marker'], $m['fields']) : $m['data'];
+        return $data.pack('n', strlen($payload) + 2).$payload;
+    }
+    /*
+     * build
+     *   Psot of each tile-part is recalculated (0 is kept as 0).
+     */
+    function build() {
+        $data = '';
+        foreach ($this->mainHeader as $m) {
+            $data .= $this->buildMarker($m);
+        }
+        foreach ($this->tileParts as $idx => $tp) {
+            $body = '';
+            foreach (array_slice($tp['markers'], 1) as $m) {
+                $body .= $this->buildMarker($m);
+            }
+            $body .= $tp['data'];
+            $sot = $tp['markers'][0];
+            if ($sot['fields']['Psot'] !== 0) {
+                $psot = 12 + strlen($body);  // SOT marker segment is 12 bytes
+                if ($sot['fields']['Psot'] !== $psot) {
+                    $this->tileParts[$idx]['markers'][0]['fields']['Psot'] = $psot;
+                    $sot['fields']['Psot'] = $psot;
+                    $sot['data'] = null;
+                }
+            }
+            $data .= $this->buildMarker($sot).$body;
+        }
+        if ($this->eoc) {
+            $data .= pack('n', self::EOC);
+        }
+        return $data.$this->trailing;
+    }
+
+    /*
+     * access
+     */
+    function getMarker($name) {
+        foreach ($this->mainHeader as $m) {
+            if ($m['name'] === $name) {
+                return $m;
+            }
+        }
+        return null;
+    }
+    function getComments() {
+        $comments = array();
+        foreach ($this->mainHeader as $m) {
+            if (($m['name'] === 'COM') && (! is_null($m['fields']))) {
+                $comments[] = $m['fields']['Ccom'];
+            }
+        }
+        return $comments;
+    }
+    /*
+     * $rcom: 1 (Latin-1 text) or 0 (binary)
+     */
+    function addComment($text, $rcom = 1) {
+        $this->mainHeader[] = array('marker' => 0xFF64, 'name' => 'COM', 'offset' => null,
+                                    'data' => null, 'fields' => array('Rcom' => $rcom, 'Ccom' => $text));
+    }
+    function removeComments() {
+        $count = count($this->mainHeader);
+        $this->mainHeader = array_values(array_filter($this->mainHeader, function($m) {
+            return $m['name'] !== 'COM';
+        }));
+        return $count - count($this->mainHeader);
+    }
+    function getInfo() {
+        $info = array();
+        $siz = $this->getMarker('SIZ');
+        if (! is_null($siz) && ! is_null($siz['fields'])) {
+            $s = $siz['fields'];
+            $info['Profile'] = sprintf('0x%04X', $s['Rsiz']);
+            $info['Width'] = $s['Xsiz'] - $s['XOsiz'];
+            $info['Height'] = $s['Ysiz'] - $s['YOsiz'];
+            $info['Components'] = array();
+            foreach ($s['Components'] as $c) {
+                $info['Components'][] = array('Depth' => ($c['Ssiz'] & 0x7F) + 1,
+                                              'Signed' => ($c['Ssiz'] >> 7),
+                                              'XRsiz' => $c['XRsiz'], 'YRsiz' => $c['YRsiz']);
+            }
+            $info['TileWidth'] = $s['XTsiz'];
+            $info['TileHeight'] = $s['YTsiz'];
+            $info['Tiles'] = (int) (ceil(($s['Xsiz'] - $s['XTOsiz']) / $s['XTsiz']) *
+                                    ceil(($s['Ysiz'] - $s['YTOsiz']) / $s['YTsiz']));
+        }
+        $cod = $this->getMarker('COD');
+        if (! is_null($cod) && ! is_null($cod['fields'])) {
+            $c = $cod['fields'];
+            $po = $c['ProgressionOrder'];
+            $info['Progression'] = isset(self::$progressionName[$po]) ? self::$progressionName[$po] : $po;
+            $info['Layers'] = $c['Layers'];
+            $info['MCT'] = $c['MCT'];
+            $info['Levels'] = $c['Levels'];
+            $info['CodeBlock'] = (1 << ($c['xcb'] + 2)).'x'.(1 << ($c['ycb'] + 2));
+            $info['Wavelet'] = ($c['Transformation'] === 1) ? '5-3 reversible' : (($c['Transformation'] === 0) ? '9-7 irreversible' : $c['Transformation']);
+            $info['SOP'] = ($c['Scod'] >> 1) & 1;
+            $info['EPH'] = ($c['Scod'] >> 2) & 1;
+        }
+        $qcd = $this->getMarker('QCD');
+        if (! is_null($qcd) && ! is_null($qcd['fields'])) {
+            $style = $qcd['fields']['Style'];
+            $info['Quantization'] = isset(self::$quantizationName[$style]) ? self::$quantizationName[$style] : $style;
+        }
+        $info['TileParts'] = count($this->tileParts);
+        $comments = $this->getComments();
+        if (count($comments)) {
+            $info['Comments'] = $comments;
+        }
+        return $info;
+    }
+
+    /*
+     * dump
+     */
+    function dump($opts = array(), $indent = '') {
+        foreach ($this->mainHeader as $m) {
+            $this->dumpMarker($m, $opts, $indent);
+        }
+        foreach ($this->tileParts as $tp) {
+            echo "{$indent}Tile-part offset:{$tp['offset']}".PHP_EOL;
+            foreach ($tp['markers'] as $m) {
+                $this->dumpMarker($m, $opts, $indent.'    ');
+            }
+            echo "{$indent}    (bitstream ".strlen($tp['data'])." bytes)".PHP_EOL;
+        }
+        if ($this->eoc) {
+            echo "{$indent}EOC(0xFFD9)".PHP_EOL;
+        }
+        if (strlen($this->trailing)) {
+            echo "{$indent}(trailing ".strlen($this->trailing)." bytes)".PHP_EOL;
+        }
+        foreach ($this->warnings as $warning) {
+            echo "{$indent}Warning: $warning".PHP_EOL;
+        }
+    }
+    function dumpMarker($m, $opts, $indent) {
+        echo $indent.$m['name'].sprintf('(0x%04X)', $m['marker']);
+        if (! is_null($m['offset'])) {
+            echo " offset:{$m['offset']}";
+        }
+        if (! is_null($m['data'])) {
+            echo " length:".(strlen($m['data']) + 2);
+        }
+        echo PHP_EOL;
+        $f = $m['fields'];
+        $in = $indent.'    ';
+        if (! is_null($f)) {
+            switch ($m['name']) {
+            case 'SIZ':
+                echo "{$in}Rsiz:".sprintf('0x%04X', $f['Rsiz'])." Xsiz:{$f['Xsiz']} Ysiz:{$f['Ysiz']} XOsiz:{$f['XOsiz']} YOsiz:{$f['YOsiz']}".PHP_EOL;
+                echo "{$in}XTsiz:{$f['XTsiz']} YTsiz:{$f['YTsiz']} XTOsiz:{$f['XTOsiz']} YTOsiz:{$f['YTOsiz']} Csiz:{$f['Csiz']}".PHP_EOL;
+                foreach ($f['Components'] as $i => $c) {
+                    echo "{$in}[$i] depth:".(($c['Ssiz'] & 0x7F) + 1).(($c['Ssiz'] & 0x80) ? ' signed' : ' unsigned');
+                    echo " XRsiz:{$c['XRsiz']} YRsiz:{$c['YRsiz']}".PHP_EOL;
+                }
+                break;
+            case 'COD':
+            case 'COC':
+                if ($m['name'] === 'COD') {
+                    $po = $f['ProgressionOrder'];
+                    echo "{$in}Scod:{$f['Scod']} (precincts:".($f['Scod'] & 1)." SOP:".(($f['Scod'] >> 1) & 1)." EPH:".(($f['Scod'] >> 2) & 1).")";
+                    echo " Progression:".(isset(self::$progressionName[$po]) ? self::$progressionName[$po] : $po);
+                    echo " Layers:{$f['Layers']} MCT:{$f['MCT']}".PHP_EOL;
+                } else {
+                    echo "{$in}Ccoc:{$f['Ccoc']} Scoc:{$f['Scoc']}".PHP_EOL;
+                }
+                echo "{$in}Levels:{$f['Levels']} CodeBlock:".(1 << ($f['xcb'] + 2))."x".(1 << ($f['ycb'] + 2));
+                echo sprintf(" CodeBlockStyle:0x%02X", $f['CodeBlockStyle']);
+                echo " Transformation:{$f['Transformation']} (".(($f['Transformation'] === 1) ? '5-3 reversible' : '9-7 irreversible').")".PHP_EOL;
+                if (isset($f['PrecinctSizes'])) {
+                    $sizes = array();
+                    foreach ($f['PrecinctSizes'] as $pp) {
+                        $sizes[] = (1 << $pp['PPx']).'x'.(1 << $pp['PPy']);
+                    }
+                    echo "{$in}Precincts: ".implode(' ', $sizes).PHP_EOL;
+                }
+                break;
+            case 'QCD':
+            case 'QCC':
+                if ($m['name'] === 'QCC') {
+                    echo "{$in}Cqcc:{$f['Cqcc']}".PHP_EOL;
+                }
+                $style = $f['Style'];
+                echo "{$in}Style:$style (".(isset(self::$quantizationName[$style]) ? self::$quantizationName[$style] : 'unknown').") GuardBits:{$f['GuardBits']}".PHP_EOL;
+                $steps = array();
+                foreach ($f['StepSizes'] as $step) {
+                    $steps[] = isset($step['Mantissa']) ? "{$step['Exponent']}/{$step['Mantissa']}" : $step['Exponent'];
+                }
+                echo "{$in}StepSizes(".(($style === 0) ? 'exponent' : 'exponent/mantissa')."): ".implode(' ', $steps).PHP_EOL;
+                break;
+            case 'COM':
+                echo "{$in}Rcom:{$f['Rcom']} ";
+                echo ($f['Rcom'] === 1) ? $f['Ccom'] : "(".strlen($f['Ccom'])." bytes)";
+                echo PHP_EOL;
+                break;
+            case 'TLM':
+                echo "{$in}Ztlm:{$f['Ztlm']} Stlm:".sprintf('0x%02X', $f['Stlm']).PHP_EOL;
+                foreach ($f['TileParts'] as $t) {
+                    echo "{$in}Ttlm:".(is_null($t['Ttlm']) ? '-' : $t['Ttlm'])." Ptlm:{$t['Ptlm']}".PHP_EOL;
+                }
+                break;
+            default:
+                $items = array();
+                foreach ($f as $k => $v) {
+                    $items[] = "$k:".(is_array($v) ? json_encode($v) : $v);
+                }
+                echo $in.implode(' ', $items).PHP_EOL;
+                break;
+            }
+        }
+        if ((! empty($opts['hexdump'])) && (! is_null($m['data'])) && strlen($m['data'])) {
+            $bit = new IO_Bit();
+            $bit->input($m['data']);
+            $bit->hexdump(0, strlen($m['data']));
+        }
+    }
+}
