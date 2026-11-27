@@ -1,0 +1,21 @@
+{
+    "name": "yoya/io_jpeg2000",
+    "type": "library",
+    "description": "JPEG 2000 (jp2, j2k) parser, dumper and builder",
+    "keywords": ["jpeg2000", "jp2", "j2k", "image"],
+    "homepage": "https://github.com/yoya/IO_JPEG2000",
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "yoya",
+            "email": "yoya@awm.jp"
+        }
+    ],
+    "require": {
+        "php": ">=7.1",
+        "yoya/io_bit": "^4.0"
+    },
+    "autoload": {
+        "psr-0": { "IO_JPEG2000": "." }
+    }
+}
