@@ -636,7 +636,7 @@ class IO_JPEG2000_Codestream {
         return $comments;
     }
     /*
-     * $rcom: 1 (Latin-1 text) or 0 (binary)
+     * $rcom: 1 (ISO/IEC 8859-15 (Latin) text) or 0 (binary), T.800 Table A.44
      */
     function addComment($text, $rcom = 1) {
         $this->mainHeader[] = array('marker' => 0xFF64, 'name' => 'COM', 'offset' => null,

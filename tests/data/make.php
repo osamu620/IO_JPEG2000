@@ -57,7 +57,7 @@ function fullCodestream() {
         .jp2Marker(0xFF5F, $poc).jp2Marker(0xFF55, $tlm).jp2Marker(0xFF63, $crg)
         .jp2Marker(0xFF60, "\x00rawppm")                       // PPM (raw)
         .jp2Marker(0xFF6F, "\x01\x02\x03")                     // unknown marker (raw)
-        .jp2Marker(0xFF64, "\x00\x01synthetic codestream")     // COM Latin-1
+        .jp2Marker(0xFF64, "\x00\x01synthetic codestream")     // COM Latin (ISO/IEC 8859-15)
         .jp2Marker(0xFF64, "\x00\x00\x01\x02\x03")             // COM binary
         .implode('', $tp)."\xFF\xD9";
 }
