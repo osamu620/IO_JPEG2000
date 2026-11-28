@@ -42,6 +42,10 @@ class IO_JPEG2000_Codestream {
     static function markerName($marker) {
         return isset(self::$markerName[$marker]) ? self::$markerName[$marker] : sprintf('0x%04X', $marker);
     }
+    // the bit of Pcap (CAP marker) for Part $part: Pcap_i is the i-th most significant bit (T.800 A.5.2)
+    static function pcapBit($part) {
+        return 1 << (32 - $part);
+    }
     // markers without a marker segment (no length field)
     static function hasNoSegment($marker) {
         return in_array($marker, array(self::SOC, self::SOD, self::EOC, 0xFF92), true) ||

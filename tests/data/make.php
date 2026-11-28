@@ -72,6 +72,43 @@ function rawCodestream() {
         .tilePart(0, 0, 1, '', dummyBitstream(11, 4))."\xFF\xD9";
 }
 
+/*
+ * HTJ2K codestream (ITU-T T.814 | ISO/IEC 15444-15): 8x4, 3 components (10 bit, the 2nd and 3rd subsampled 2x1)
+ * Rsiz: extended capabilities (CAP), CAP Pcap15 with Ccap15 0xC023 (MIXED, HTIRV, MAGB P=3), CPF,
+ * COD HT code-blocks (0x40), COC HT or Part 1 code-blocks with RESET (0xC2), COC HT with CAUSAL (0x48)
+ */
+function htCodestream() {
+    $siz = pack('nNNNNNNNNn', 0x4000, 8, 4, 0, 0, 8, 4, 0, 0, 3)."\x09\x01\x01"."\x09\x02\x01"."\x09\x02\x01";
+    $cap = pack('N', 0x00020000).pack('n', 0xC023);
+    $cpf = pack('n', 1);                                                   // CPFnum 0
+    $cod = "\x00\x00".pack('n', 1)."\x00"."\x02\x04\x04\x40\x00";        // LRCP, 1 layer, 2 levels, 64x64, HT, 9-7
+    $coc1 = "\x01"."\x00"."\x02\x04\x04\xC2\x00";
+    $coc2 = "\x02"."\x00"."\x02\x04\x04\x48\x00";
+    $qcd = "\x22".pack('n7', 0x4800, 0x5000, 0x5000, 0x5800, 0x5800, 0x5800, 0x6000); // scalar expounded, guard 1
+    return "\xFF\x4F".jp2Marker(0xFF51, $siz).jp2Marker(0xFF50, $cap).jp2Marker(0xFF59, $cpf)
+        .jp2Marker(0xFF52, $cod).jp2Marker(0xFF53, $coc1).jp2Marker(0xFF53, $coc2).jp2Marker(0xFF5C, $qcd)
+        .jp2Marker(0xFF64, "\x00\x01HTJ2K")
+        .tilePart(0, 0, 1, '', dummyBitstream(13, 5))."\xFF\xD9";
+}
+
+/*
+ * codestream with ITU-T T.801 | ISO/IEC 15444-2 extensions: 8x8, 1 component
+ * Rsiz 0x8061 (variable DC offset, arbitrary decomposition, arbitrary transformation kernel),
+ * DCO, DFS and ATK (raw), COD with ATK index 2, COC with DFS index 1 (Levels 0x81), RLT in the tile-part header (raw)
+ */
+function part2Codestream() {
+    $siz = pack('nNNNNNNNNn', 0x8061, 8, 8, 0, 0, 8, 8, 0, 0, 1)."\x07\x01\x01";
+    $cod = "\x01\x00".pack('n', 1)."\x00"."\x02\x04\x04\x00\x02"."\x77\x88\x88"; // precincts, 2 levels, ATK index 2
+    $coc = "\x00"."\x01"."\x81\x04\x04\x00\x02"."\x77\x88\x88";                  // DFS index 1: 2 levels (of COD)
+    $qcd = "\x40"."\x40\x48\x48\x50\x50\x50\x58";
+    return "\xFF\x4F".jp2Marker(0xFF51, $siz)
+        .jp2Marker(0xFF70, "\x00\x10")                         // DCO (raw)
+        .jp2Marker(0xFF72, pack('nC', 1, 2)."\x50")            // DFS (raw)
+        .jp2Marker(0xFF79, pack('n', 2)."\x00\x00\x00")        // ATK (raw)
+        .jp2Marker(0xFF52, $cod).jp2Marker(0xFF53, $coc).jp2Marker(0xFF5C, $qcd)
+        .tilePart(0, 0, 1, jp2Marker(0xFF95, "\x00\x01\x00\x09"), dummyBitstream(9, 6))."\xFF\xD9"; // RLT (raw)
+}
+
 function makeFiles() {
     $files = [];
     $sig = "\x00\x00\x00\x0CjP  \x0D\x0A\x87\x0A";

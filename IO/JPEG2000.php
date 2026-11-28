@@ -324,6 +324,7 @@ class IO_JPEG2000 {
     }
     /*
      * wrap a raw codestream into a JP2 file
+     *   (a JPH file for an HTJ2K codestream: ITU-T T.814 | ISO/IEC 15444-15 Annex D)
      *   opts: icc   => ICC profile (default: enumerated sRGB, or greyscale for 1 or 2 components)
      *         alpha => true: the last component is opacity (cdef box)
      */
@@ -335,6 +336,7 @@ class IO_JPEG2000 {
             throw new IO_JPEG2000_Exception("no SIZ marker");
         }
         $s = $siz['fields'];
+        $brand = self::fileBrandForCodestream($codestream);
         $nc = $s['Csiz'];
         $ssiz = array();
         foreach ($s['Components'] as $c) {
@@ -367,10 +369,31 @@ class IO_JPEG2000 {
         $jp2 = new IO_JPEG2000();
         $jp2->boxes = array(
             new IO_JPEG2000_Box('jP  ', array('Signature' => 0x0D0A870A)),
-            new IO_JPEG2000_Box('ftyp', array('BR' => 'jp2 ', 'MinV' => 0, 'CL' => array('jp2 '))),
+            new IO_JPEG2000_Box('ftyp', array('BR' => $brand, 'MinV' => 0, 'CL' => array($brand))),
             $jp2h,
             $jp2c,
         );
         return $jp2->build();
+    }
+    /*
+     * brand of the file that can hold the codestream
+     *   'jp2 ': the codestream needs only ITU-T T.800 | ISO/IEC 15444-1
+     *   'jph ': HTJ2K (Pcap15 of the CAP marker, T.814 Annex D.3)
+     *   a codestream with ISO/IEC 15444-2 extensions needs a JPX file (with a reader requirements box),
+     *   which is not written here: exception
+     */
+    static function fileBrandForCodestream($codestream) {
+        $siz = $codestream->getMarker('SIZ');
+        $rsiz = (is_null($siz) || is_null($siz['fields'])) ? 0 : $siz['fields']['Rsiz'];
+        $cap = $codestream->getMarker('CAP');
+        $pcap = (is_null($cap) || is_null($cap['fields'])) ? 0 : $cap['fields']['Pcap'];
+        if (($rsiz & 0x8000) || ($pcap & IO_JPEG2000_Codestream::pcapBit(2))) {
+            throw new IO_JPEG2000_Exception(sprintf("the codestream uses ISO/IEC 15444-2 extensions (Rsiz:0x%04X Pcap:0x%08X): ".
+                                                    "it needs a JPX file, which is not supported", $rsiz, $pcap));
+        }
+        if ($pcap & IO_JPEG2000_Codestream::pcapBit(15)) {
+            return 'jph ';
+        }
+        return 'jp2 ';
     }
 }

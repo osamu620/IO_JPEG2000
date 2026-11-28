@@ -470,6 +470,12 @@ check("buildJP2FromCodestream bpcc, alpha", array(0xFF, array(7, 7, 0x87), 16,
                                                         array('Cn' => 2, 'Typ' => 1, 'Asoc' => 0))),
       array($j->find('jp2h/ihdr')->fields['BPC'], $j->find('jp2h/bpcc')->fields['BPC'], $j->find('jp2h/colr')->fields['EnumCS'],
             $j->find('jp2h/cdef')->fields['Channels']));
+// an HTJ2K codestream goes into JPH (T.814 D.3), one with Part 2 extensions is refused (it needs JPX)
+$j = parseJ2(IO_JPEG2000::buildJP2FromCodestream(htCodestream()));
+check("buildJP2FromCodestream HTJ2K is JPH", array(array(), array('BR' => 'jph ', 'MinV' => 0, 'CL' => array('jph ')), 'JPH', htCodestream()),
+      array($j->warnings, $j->find('ftyp')->fields, $j->getInfo()['Format'], $j->find('jp2c')->data));
+checkThrows("buildJP2FromCodestream Part 2", '/^IO_JPEG2000_Exception: the codestream uses ISO\/IEC 15444-2 extensions \(Rsiz:0x8061 Pcap:0x00000000\)/',
+            function () { IO_JPEG2000::buildJP2FromCodestream(part2Codestream()); });
 
 // dump(): no warnings / notices
 $warnings = array();
@@ -634,6 +640,11 @@ list($status, $out, $err) = runPHP(array('sample/jp2wrap.php', '-f', "$dataDir/r
 $j = parseJ2($out);
 check("jp2wrap -i -a", array(0, '', $newICC, array(array('Cn' => 0, 'Typ' => 1, 'Asoc' => 0))),
       array($status, $err, $j->getICCProfile(), $j->find('jp2h/cdef')->fields['Channels']));
+$part2File = tempnam(sys_get_temp_dir(), 'iojp2');
+file_put_contents($part2File, part2Codestream());
+register_shutdown_function('unlink', $part2File);
+list($status, $out, $err) = runPHP(array('sample/jp2wrap.php', '-f', $part2File));
+check("jp2wrap Part 2 codestream", array(1, '', 1), array($status, $out, preg_match('/^Error: the codestream uses ISO\/IEC 15444-2 extensions /', $err)));
 foreach (array('jp2dump.php', 'jp2colr.php', 'jp2comment.php', 'jp2extract.php', 'jp2info.php', 'jp2rebuild.php', 'jp2wrap.php') as $sample) {
     list($status, $out, $err) = runPHP(array("sample/$sample"));
     check("$sample usage", array(1, '', 1), array($status, $out, substr_count($err, "Usage: php $sample")));
