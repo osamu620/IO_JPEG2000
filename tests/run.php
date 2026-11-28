@@ -286,7 +286,7 @@ foreach ($madeFiles as $name => $bytes) {
 $names = array_keys($madeFiles);
 sort($names);
 check("data files", $names, array_values(array_diff(array_map('basename', glob("$dataDir/*")), array('make.php'))));
-$validFiles = array('full.jp2', 'xlbox.jp2', 'raw.j2k', 'ht.jph');
+$validFiles = array('full.jp2', 'xlbox.jp2', 'raw.j2k', 'ht.jph', 'part2.jpx');
 
 // full.jp2: boxes
 $full = file_get_contents("$dataDir/full.jp2");
@@ -429,6 +429,18 @@ check("ht.jph", array(array(), array(), array('jP  ', 'ftyp', array('jp2h' => ar
 $info = $j->getInfo();
 check("ht.jph info", array('JPH', 'jph ', 'H.273 COLPRIMS:9(BT.2020) TRANSFC:16(SMPTE ST 2084 (PQ)) MATCOEFFS:9(BT.2020 non-constant) VIDFRNG:1'),
       array($info['Format'], $info['Compatibility'], $info['ColourSpace']));
+// part2.jpx: JPX superboxes (T.801 Annex M), a codestream with Part 2 extensions
+$j = parseJ2(file_get_contents("$dataDir/part2.jpx"));
+check("part2.jpx", array(array(), array(), array('jP  ', 'ftyp', 'rreq', array('jp2h' => array('ihdr', 'colr')), array('grp ' => array('xml ')),
+                                                 array('comp' => array('copt', 'inst')), array('drep' => array('gtso')), array('jclx' => array('jlxi')),
+                                                 'jp2c', array('j2cx' => array('j2ci', 'jp2c'))),
+                         array('XML' => '<g/>'), part2Codestream(), rawCodestream()),
+      array($j->warnings, $j->getCodestream()->warnings, boxTree($j->boxes), $j->find('grp /xml ')->fields,
+            $j->getCodestream()->build(), $j->find('j2cx/jp2c')->codestream->build()));
+$info = $j->getInfo();
+check("part2.jpx info", array('JPX', 'rreq,grp ,comp,drep,jclx,j2cx',
+                              '0x8061 (Part 2: variable DC offset, arbitrary decomposition style, arbitrary transformation kernel)', 2, 'ATK index 2'),
+      array($info['Format'], $info['OtherBoxes'], $info['Profile'], $info['Levels'], $info['Wavelet']));
 // EP of the enumerated method (T.801 M.11.7.4): CIELab, CIEJab
 $ep = pack('N7', 100, 0, 255, 128, 255, 128, 0x00443530);
 $colr = IO_JPEG2000_Box::parseContent('colr', "\x01\x00\x00".pack('N', 14).$ep);

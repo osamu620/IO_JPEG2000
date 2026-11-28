@@ -148,6 +148,17 @@ function makeFiles() {
     $files['ht.jph'] = $sig.jp2Box('ftyp', 'jph '.pack('N', 0).'jph ')
         .jp2Box('jp2h', jp2Box('ihdr', pack('NNnCCCC', 4, 8, 3, 9, 7, 0, 0)).jp2Box('colr', "\x05\x00\x00".pack('nnnC', 9, 16, 9, 0x80)))
         .jp2Box('jp2c', htCodestream());
+    // JPX (T.801 | ISO/IEC 15444-2 Annex M) with the codestream with Part 2 extensions, and the superboxes
+    // grp (xml), comp (copt, inst), drep (gtso), jclx (jlxi), j2cx (j2ci, jp2c); rreq and the other boxes are raw
+    $files['part2.jpx'] = $sig.jp2Box('ftyp', 'jpx '.pack('N', 0).'jpx ')
+        .jp2Box('rreq', "\x01\xFF\xFF".pack('nn', 0, 0))
+        .jp2Box('jp2h', jp2Box('ihdr', pack('NNnCCCC', 8, 8, 1, 7, 7, 0, 0)).jp2Box('colr', "\x01\x00\x00".pack('N', 17)))
+        .jp2Box('grp ', jp2Box('xml ', '<g/>'))
+        .jp2Box('comp', jp2Box('copt', pack('NNC', 8, 8, 0)).jp2Box('inst', pack('nnN', 0, 0, 0)))
+        .jp2Box('drep', jp2Box('gtso', 'gtso data'))
+        .jp2Box('jclx', jp2Box('jlxi', pack('nnN', 1, 0, 0)))
+        .jp2Box('jp2c', part2Codestream())
+        .jp2Box('j2cx', jp2Box('j2ci', pack('N', 1)).jp2Box('jp2c', rawCodestream()));
     return $files;
 }
 

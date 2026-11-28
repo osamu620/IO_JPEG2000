@@ -25,7 +25,9 @@ class IO_JPEG2000_Box {
     var $lboxZero = false;  // LBox was 0 (box extends to the end of file)
     var $truncated = false;
 
-    static $superBoxTypes = array('jp2h', 'res ', 'uinf', 'jpch', 'jplh', 'cgrp', 'ftbl', 'asoc');
+    // T.800 Annex I, T.801 | ISO/IEC 15444-2 Annex M (comp M.11.10, drep M.11.15, jclx M.11.21, j2cx M.11.23, grp M.11.25)
+    static $superBoxTypes = array('jp2h', 'res ', 'uinf', 'jpch', 'jplh', 'cgrp', 'ftbl', 'asoc',
+                                  'comp', 'drep', 'jclx', 'j2cx', 'grp ');
     static $enumCSName = array(
         0 => 'bi-level', 1 => 'YCbCr(1)', 3 => 'YCbCr(2)', 4 => 'YCbCr(3)', 9 => 'PhotoYCC',
         11 => 'CMY', 12 => 'CMYK', 13 => 'YCCK', 14 => 'CIELab', 15 => 'bi-level(2)',
