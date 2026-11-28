@@ -143,6 +143,11 @@ function makeFiles() {
     $cs = fullCodestream();
     $files['truncated.jp2'] = substr($files['full.jp2'], 0, strlen($files['full.jp2']) - strlen($cs) + strpos($cs, "\xFF\x93") + 5);
     $files['truncated.j2k'] = substr($files['raw.j2k'], 0, 30);
+    // JPH (T.814 | ISO/IEC 15444-15 Annex D) with the parameterized colourspace (METH 5, Rec. ITU-T H.273:
+    // BT.2020 primaries, PQ, BT.2020 non-constant luminance matrix, full range)
+    $files['ht.jph'] = $sig.jp2Box('ftyp', 'jph '.pack('N', 0).'jph ')
+        .jp2Box('jp2h', jp2Box('ihdr', pack('NNnCCCC', 4, 8, 3, 9, 7, 0, 0)).jp2Box('colr', "\x05\x00\x00".pack('nnnC', 9, 16, 9, 0x80)))
+        .jp2Box('jp2c', htCodestream());
     return $files;
 }
 

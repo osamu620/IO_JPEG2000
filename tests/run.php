@@ -286,7 +286,7 @@ foreach ($madeFiles as $name => $bytes) {
 $names = array_keys($madeFiles);
 sort($names);
 check("data files", $names, array_values(array_diff(array_map('basename', glob("$dataDir/*")), array('make.php'))));
-$validFiles = array('full.jp2', 'xlbox.jp2', 'raw.j2k');
+$validFiles = array('full.jp2', 'xlbox.jp2', 'raw.j2k', 'ht.jph');
 
 // full.jp2: boxes
 $full = file_get_contents("$dataDir/full.jp2");
@@ -419,6 +419,31 @@ $info = $j->getInfo();
 check("raw.j2k info", array('J2K (codestream)', 'LRCP', '9-7 irreversible', '16x16', 2, array(array('Depth' => 12, 'Signed' => 0, 'XRsiz' => 1, 'YRsiz' => 1))),
       array($info['Format'], $info['Progression'], $info['Wavelet'], $info['CodeBlock'], $info['Levels'], $info['Components']));
 check("raw.j2k no boxes", array(array(), null, null), array($j->findAll('jp2h/colr'), $j->find('jp2h'), $j->getICCProfile()));
+
+// ht.jph: JPH, colr with the parameterized colourspace (METH 5)
+$j = parseJ2(file_get_contents("$dataDir/ht.jph"));
+check("ht.jph", array(array(), array(), array('jP  ', 'ftyp', array('jp2h' => array('ihdr', 'colr')), 'jp2c'),
+                      array('METH' => 5, 'PREC' => 0, 'APPROX' => 0, 'COLPRIMS' => 9, 'TRANSFC' => 16, 'MATCOEFFS' => 9,
+                            'VIDFRNG' => 1, 'VIDFRNG_RSVD' => 0), htCodestream()),
+      array($j->warnings, $j->getCodestream()->warnings, boxTree($j->boxes), $j->find('jp2h/colr')->fields, $j->find('jp2c')->data));
+$info = $j->getInfo();
+check("ht.jph info", array('JPH', 'jph ', 'H.273 COLPRIMS:9(BT.2020) TRANSFC:16(SMPTE ST 2084 (PQ)) MATCOEFFS:9(BT.2020 non-constant) VIDFRNG:1'),
+      array($info['Format'], $info['Compatibility'], $info['ColourSpace']));
+// EP of the enumerated method (T.801 M.11.7.4): CIELab, CIEJab
+$ep = pack('N7', 100, 0, 255, 128, 255, 128, 0x00443530);
+$colr = IO_JPEG2000_Box::parseContent('colr', "\x01\x00\x00".pack('N', 14).$ep);
+$box = new IO_JPEG2000_Box('colr', $colr);
+check("colr CIELab EP", array(array('METH' => 1, 'PREC' => 0, 'APPROX' => 0, 'EnumCS' => 14, 'EP' => $ep), "\x01\x00\x00".pack('N', 14).$ep,
+                              'METH:1 PREC:0 APPROX:0 EnumCS:14(CIELab) EP:RL:100 OL:0 RA:255 OA:128 RB:255 OB:128 IL:0x00443530'),
+      array($colr, $box->buildContent(), $box->fieldsString()));
+$box = new IO_JPEG2000_Box('colr', IO_JPEG2000_Box::parseContent('colr', "\x01\x00\x00".pack('N', 19).pack('N6', 100, 0, 255, 128, 255, 128)));
+check("colr CIEJab EP", 'METH:1 PREC:0 APPROX:0 EnumCS:19(CIEJab) EP:RJ:100 OJ:0 RA:255 OA:128 RB:255 OB:128', $box->fieldsString());
+checkThrows("colr sRGB with extra bytes", '/^IO_JPEG2000_Exception: colr box has 1 extra bytes$/',
+            function () { IO_JPEG2000_Box::parseContent('colr', "\x01\x00\x00".pack('N', 16)."\x00"); });
+$box = new IO_JPEG2000_Box('colr', IO_JPEG2000_Box::parseContent('colr', "\x05\x00\x00".pack('nnn', 1, 13, 0)));
+check("colr METH 5 of a wrong length kept as Data", 'METH:5 PREC:0 APPROX:0 Data:6 bytes', $box->fieldsString());
+$box = new IO_JPEG2000_Box('colr', array('METH' => 1, 'PREC' => 0, 'APPROX' => 0, 'EnumCS' => 25));
+check("colr scRGB (T.801 Table M.25)", 'METH:1 PREC:0 APPROX:0 EnumCS:25(scRGB)', $box->fieldsString());
 // XTsiz 0 (not allowed, T.800 Table A.9): getInfo() has no Tiles instead of dividing by zero
 $j = parseJ2(substr_replace(rawCodestream(), pack('N', 0), 2 + 4 + 2 + 16, 4));
 try {
@@ -602,6 +627,8 @@ foreach (array("Box:jP   offset:0 length:12\n    Signature:0x0D0A870A\n",
                "        (bitstream 7 bytes)\n    EOC(0xFFD9)\n") as $line) {
     check("full.jp2 dump has ".json_encode($line), 1, substr_count($out, $line));
 }
+check("ht.jph dump", 1, substr_count($dumps['ht.jph']['[]'],
+      "        METH:5 PREC:0 APPROX:0 COLPRIMS:9(BT.2020) TRANSFC:16(SMPTE ST 2084 (PQ)) MATCOEFFS:9(BT.2020 non-constant) VIDFRNG:1\n"));
 check("full.jp2 dump -v prints xml", 1, substr_count($dumps['full.jp2']['{"verbose":true}'], "    XML:25 bytes\n<?xml version=\"1.0\"?><x/>\n"));
 check("xlbox.jp2 dump", array(1, 2, 1), array(substr_count($dumps['xlbox.jp2']['[]'], "Box:ftyp offset:12 length:28 (XLBox)\n"),
                                               substr_count($dumps['xlbox.jp2']['[]'], " (XLBox)\n"),
@@ -666,7 +693,7 @@ CODE;
 foreach ($validFiles as $file) {
     list($status, $out, $err) = runPHP(array('-r', $code, "$dataDir/$file"));
     check("$file truncations", array(0, '', 0), array($status, $err, substr_count($out, "WARNING")));
-    if (substr($file, -4) === '.jp2') {
+    if (substr($file, -4) !== '.j2k') {
         check("$file truncations throw only before the signature ends", "throws:0-11:12\n", $out);
     }
 }

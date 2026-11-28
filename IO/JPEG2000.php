@@ -191,6 +191,8 @@ class IO_JPEG2000 {
                 if (isset($f['EnumCS'])) {
                     $cs = $f['EnumCS'];
                     $info['ColourSpace'] = isset(IO_JPEG2000_Box::$enumCSName[$cs]) ? IO_JPEG2000_Box::$enumCSName[$cs] : "EnumCS:$cs";
+                } elseif (isset($f['COLPRIMS'])) {
+                    $info['ColourSpace'] = 'H.273 '.IO_JPEG2000_Box::h273String($f);
                 } elseif (isset($f['ICC'])) {
                     $info['ColourSpace'] = 'ICC';
                     $info['ICCProfile'] = strlen($f['ICC']).' bytes';
