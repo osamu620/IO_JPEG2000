@@ -476,6 +476,13 @@ $j2->setICCProfile($newICC, 3);
 $j3 = parseJ2($j2->build());
 check("edit setICCProfile", array(array('METH' => 3, 'PREC' => 0, 'APPROX' => 0, 'ICC' => $newICC), $newICC, 2),
       array($j3->find('jp2h/colr')->fields, $j3->getICCProfile(), count($j3->findAll('jp2h/colr'))));
+// a marker segment is at most 65535 bytes long (16-bit length): longer ones are not written
+$cs = parseJ2(rawCodestream())->getCodestream();
+$cs->addComment(str_repeat('a', 65531));  // Lcom 65535
+check("COM of 65535 bytes", array('raw j2k', str_repeat('a', 65531)), parseJ2($cs->build())->getCodestream()->getComments());
+$cs->addComment(str_repeat('a', 65532));
+checkThrows("COM longer than 65535 bytes", '/^IO_JPEG2000_Exception: COM marker segment length:65536 longer than 65535$/',
+            function () use ($cs) { $cs->build(); });
 $j = parseJ2(file_get_contents("$dataDir/raw.j2k"));
 checkThrows("setColr without jp2h", '/^IO_JPEG2000_Exception: no jp2h box$/', function () use ($j) { $j->setEnumColourSpace(16); });
 $j->getCodestream()->addComment('more');

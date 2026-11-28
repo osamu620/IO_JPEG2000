@@ -434,6 +434,9 @@ class IO_JPEG2000_Codestream {
             return $data;
         }
         $payload = is_null($m['data']) ? $this->buildFields($m['marker'], $m['fields']) : $m['data'];
+        if (strlen($payload) + 2 > 0xFFFF) {  // the length field is 16 bits
+            throw new IO_JPEG2000_Exception(self::markerName($m['marker'])." marker segment length:".(strlen($payload) + 2)." longer than 65535");
+        }
         return $data.pack('n', strlen($payload) + 2).$payload;
     }
     /*
