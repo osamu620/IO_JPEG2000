@@ -449,6 +449,17 @@ $cs->dump();
 $out = ob_get_clean();
 check("Part 2 dump", array(1, 1), array(substr_count($out, "    Levels:2 CodeBlock:64x64 CodeBlockStyle:0x00 Transformation:2 (ATK index 2)\n"),
                                         substr_count($out, "    Levels:129 (DFS index 1) CodeBlock:64x64 CodeBlockStyle:0x00 Transformation:2 (ATK index 2)\n")));
+check("Part 2 marker names (T.801 Table A.19)", array(array('SOC', 'SIZ', 'DCO', 'DFS', 'ATK', 'COD', 'COC', 'QCD'), array('SOT', 'RLT', 'SOD')),
+      array(markerNames($cs->mainHeader), markerNames($cs->tileParts[0]['markers'])));
+// PRF (T.800 A.5.3: after SIZ, Rsiz 0x0FFF), CPF (T.814 A.6)
+$data = substr_replace(substr_replace(rawCodestream(), pack('n', 0x0FFF), 6, 2), jp2Marker(0xFF56, pack('n', 1)), 2 + 2 + 41, 0);
+$cs = parseJ2($data)->getCodestream();
+check("PRF", array(array(), array('SOC', 'SIZ', 'PRF', 'COD', 'QCD', 'COM'), array('Pprf' => array(1), 'PRFnum' => 4096), md5($data)),
+      array($cs->warnings, markerNames($cs->mainHeader), $cs->getMarker('PRF')['fields'], md5($cs->build())));
+$cs = parseJ2(htCodestream())->getCodestream();
+check("CPF", array(array(), array('Pcpf' => array(1), 'CPFnum' => 0)), array($cs->warnings, $cs->getMarker('CPF')['fields']));
+check("wordsToNumber", array(4095 + 2 + (3 << 16) + (4 << 32), null),
+      array(IO_JPEG2000_Codestream::wordsToNumber(array(2, 3, 4), 4095), IO_JPEG2000_Codestream::wordsToNumber(array(1, 1, 1, 1), 4095)));
 check("levelsString", array('5', '129 (DFS index 1)', '255 (ADS index 127)', '128 (reserved)'),
       array(IO_JPEG2000_Codestream::levelsString(5), IO_JPEG2000_Codestream::levelsString(0x81),
             IO_JPEG2000_Codestream::levelsString(0xFF, true), IO_JPEG2000_Codestream::levelsString(0x80)));

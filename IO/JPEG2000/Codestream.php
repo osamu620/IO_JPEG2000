@@ -31,10 +31,14 @@ class IO_JPEG2000_Codestream {
         0xFF55 => 'TLM', 0xFF57 => 'PLM', 0xFF58 => 'PLT', 0xFF60 => 'PPM',
         0xFF61 => 'PPT', 0xFF63 => 'CRG', 0xFF64 => 'COM', 0xFF90 => 'SOT',
         0xFF91 => 'SOP', 0xFF92 => 'EPH', 0xFF93 => 'SOD', 0xFFD9 => 'EOC',
-        // Part 2, Part 15
-        0xFF50 => 'CAP', 0xFF59 => 'CPF', 0xFF72 => 'DFS', 0xFF73 => 'ADS',
+        0xFF50 => 'CAP', 0xFF56 => 'PRF',
+        // T.814 | ISO/IEC 15444-15 (HTJ2K)
+        0xFF59 => 'CPF',
+        // T.801 | ISO/IEC 15444-2 (Table A.19)
+        0xFF70 => 'DCO', 0xFF71 => 'VMS', 0xFF72 => 'DFS', 0xFF73 => 'ADS',
         0xFF74 => 'MCT', 0xFF75 => 'MCC', 0xFF76 => 'NLT', 0xFF77 => 'MCO',
-        0xFF78 => 'CBD', 0xFF79 => 'ATK',
+        0xFF78 => 'CBD', 0xFF79 => 'ATK', 0xFF5A => 'QPD', 0xFF5B => 'QPC',
+        0xFF95 => 'RLT',
     );
     static $progressionName = array(0 => 'LRCP', 1 => 'RLCP', 2 => 'RPCL', 3 => 'PCRL', 4 => 'CPRL');
     static $quantizationName = array(0 => 'none', 1 => 'scalar derived', 2 => 'scalar expounded');
@@ -273,6 +277,20 @@ class IO_JPEG2000_Codestream {
                 $f['Ccap'][] = $bit->getUI16BE();
             }
             break;
+        case 'PRF':  // T.800 A.5.3: PRFnum = 4095 + sum(Pprf_i * 2^(16(i - 1)))
+            $f['Pprf'] = array();
+            while ($bit->hasNextData(2)) {
+                $f['Pprf'][] = $bit->getUI16BE();
+            }
+            $f['PRFnum'] = self::wordsToNumber($f['Pprf'], 4095);
+            break;
+        case 'CPF':  // T.814 A.6: CPFnum = -1 + sum(Pcpf_i * 2^(16(i - 1)))
+            $f['Pcpf'] = array();
+            while ($bit->hasNextData(2)) {
+                $f['Pcpf'][] = $bit->getUI16BE();
+            }
+            $f['CPFnum'] = self::wordsToNumber($f['Pcpf'], -1);
+            break;
         default:
             return null;
         }
@@ -281,6 +299,17 @@ class IO_JPEG2000_Codestream {
             throw new IO_JPEG2000_Exception("has ".(strlen($data) - $pos)." extra bytes");
         }
         return $f;
+    }
+    // $base + sum(words[i] * 2^(16 i)); null for more than 3 words (beyond the integer range)
+    static function wordsToNumber($words, $base) {
+        if (count($words) > 3) {
+            return null;
+        }
+        $n = $base;
+        foreach ($words as $i => $w) {
+            $n += $w << (16 * $i);
+        }
+        return $n;
     }
     function parseSPcod($bit, $s) {
         $f = array(
