@@ -419,6 +419,30 @@ check("raw.j2k info", array('J2K (codestream)', 'LRCP', '9-7 irreversible', '16x
       array($info['Format'], $info['Progression'], $info['Wavelet'], $info['CodeBlock'], $info['Levels'], $info['Components']));
 check("raw.j2k no boxes", array(array(), null, null), array($j->findAll('jp2h/colr'), $j->find('jp2h'), $j->getICCProfile()));
 
+// Part 2: a DFS index in Levels (T.801 Table A.9), an ATK index in Transformation (T.801 Table A.10)
+$cs = new IO_JPEG2000_Codestream();
+$cs->parse(part2Codestream());
+$coc = $cs->getMarker('COC')['fields'];
+check("Part 2 COC with a DFS index", array(array(), 0x81, array(array('PPx' => 7, 'PPy' => 7), array('PPx' => 8, 'PPy' => 8), array('PPx' => 8, 'PPy' => 8)), 2),
+      array($cs->warnings, $coc['Levels'], $coc['PrecinctSizes'], $coc['Transformation']));
+check("Part 2 rebuild", md5(part2Codestream()), md5($cs->build()));
+foreach ($cs->mainHeader as $i => $m) {
+    if (in_array($m['name'], array('COD', 'COC'), true)) {
+        $cs->mainHeader[$i]['data'] = null;
+    }
+}
+check("Part 2 rebuild from fields", md5(part2Codestream()), md5($cs->build()));
+$info = $cs->getInfo();
+check("Part 2 info", array(2, 'ATK index 2'), array($info['Levels'], $info['Wavelet']));
+ob_start();
+$cs->dump();
+$out = ob_get_clean();
+check("Part 2 dump", array(1, 1), array(substr_count($out, "    Levels:2 CodeBlock:64x64 CodeBlockStyle:0x00 Transformation:2 (ATK index 2)\n"),
+                                        substr_count($out, "    Levels:129 (DFS index 1) CodeBlock:64x64 CodeBlockStyle:0x00 Transformation:2 (ATK index 2)\n")));
+check("levelsString", array('5', '129 (DFS index 1)', '255 (ADS index 127)', '128 (reserved)'),
+      array(IO_JPEG2000_Codestream::levelsString(5), IO_JPEG2000_Codestream::levelsString(0x81),
+            IO_JPEG2000_Codestream::levelsString(0xFF, true), IO_JPEG2000_Codestream::levelsString(0x80)));
+
 // build(): byte-identical, also when made from fields
 foreach ($validFiles as $file) {
     $data = file_get_contents("$dataDir/$file");

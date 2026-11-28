@@ -292,12 +292,41 @@ class IO_JPEG2000_Codestream {
         );
         if ($s & 1) {  // user defined precincts
             $f['PrecinctSizes'] = array();
-            for ($i = 0; $i <= $f['Levels']; $i++) {
+            // Levels with the MSB set is a DFS or ADS index (T.801 | ISO/IEC 15444-2 Table A.9), and the
+            // number of levels is given elsewhere (COD, DFS, ADS): the rest of the segment are the precinct sizes
+            $dfs = ($f['Levels'] & 0x80) !== 0;
+            for ($i = 0; $dfs ? $bit->hasNextData(1) : ($i <= $f['Levels']); $i++) {
                 $pp = $bit->getUI8();
                 $f['PrecinctSizes'][] = array('PPx' => $pp & 0x0F, 'PPy' => $pp >> 4);
             }
         }
         return $f;
+    }
+    /*
+     * Levels of SPcod / SPcoc
+     *   0 - 32: number of decomposition levels
+     *   0x81 - 0xFF: T.801 | ISO/IEC 15444-2 Table A.9, DFS index (main header) or ADS index (tile-part header)
+     */
+    static function levelsString($levels, $inTilePart = false) {
+        if (($levels & 0x80) === 0) {
+            return (string) $levels;
+        }
+        $index = $levels & 0x7F;
+        return "$levels (".(($index === 0) ? 'reserved' : ($inTilePart ? 'ADS' : 'DFS')." index $index").")";
+    }
+    /*
+     * Transformation of SPcod / SPcoc
+     *   0: 9-7 irreversible, 1: 5-3 reversible (T.800 Table A.20)
+     *   2 - 255: ATK index (T.801 | ISO/IEC 15444-2 Table A.10)
+     */
+    static function transformationName($transformation) {
+        if ($transformation === 0) {
+            return '9-7 irreversible';
+        }
+        if ($transformation === 1) {
+            return '5-3 reversible';
+        }
+        return "ATK index $transformation";
     }
     function parseQuantization($bit, $length) {
         $s = $bit->getUI8();
@@ -499,9 +528,9 @@ class IO_JPEG2000_Codestream {
             $info['Progression'] = isset(self::$progressionName[$po]) ? self::$progressionName[$po] : $po;
             $info['Layers'] = $c['Layers'];
             $info['MCT'] = $c['MCT'];
-            $info['Levels'] = $c['Levels'];
+            $info['Levels'] = ($c['Levels'] & 0x80) ? self::levelsString($c['Levels']) : $c['Levels'];
             $info['CodeBlock'] = (1 << ($c['xcb'] + 2)).'x'.(1 << ($c['ycb'] + 2));
-            $info['Wavelet'] = ($c['Transformation'] === 1) ? '5-3 reversible' : (($c['Transformation'] === 0) ? '9-7 irreversible' : $c['Transformation']);
+            $info['Wavelet'] = self::transformationName($c['Transformation']);
             $info['SOP'] = ($c['Scod'] >> 1) & 1;
             $info['EPH'] = ($c['Scod'] >> 2) & 1;
         }
@@ -528,7 +557,7 @@ class IO_JPEG2000_Codestream {
         foreach ($this->tileParts as $tp) {
             echo "{$indent}Tile-part offset:{$tp['offset']}".PHP_EOL;
             foreach ($tp['markers'] as $m) {
-                $this->dumpMarker($m, $opts, $indent.'    ');
+                $this->dumpMarker($m, $opts, $indent.'    ', true);
             }
             echo "{$indent}    (bitstream ".strlen($tp['data'])." bytes)".PHP_EOL;
         }
@@ -542,7 +571,7 @@ class IO_JPEG2000_Codestream {
             echo "{$indent}Warning: $warning".PHP_EOL;
         }
     }
-    function dumpMarker($m, $opts, $indent) {
+    function dumpMarker($m, $opts, $indent, $inTilePart = false) {
         echo $indent.$m['name'].sprintf('(0x%04X)', $m['marker']);
         if (! is_null($m['offset'])) {
             echo " offset:{$m['offset']}";
@@ -573,9 +602,9 @@ class IO_JPEG2000_Codestream {
                 } else {
                     echo "{$in}Ccoc:{$f['Ccoc']} Scoc:{$f['Scoc']}".PHP_EOL;
                 }
-                echo "{$in}Levels:{$f['Levels']} CodeBlock:".(1 << ($f['xcb'] + 2))."x".(1 << ($f['ycb'] + 2));
+                echo "{$in}Levels:".self::levelsString($f['Levels'], $inTilePart)." CodeBlock:".(1 << ($f['xcb'] + 2))."x".(1 << ($f['ycb'] + 2));
                 echo sprintf(" CodeBlockStyle:0x%02X", $f['CodeBlockStyle']);
-                echo " Transformation:{$f['Transformation']} (".(($f['Transformation'] === 1) ? '5-3 reversible' : '9-7 irreversible').")".PHP_EOL;
+                echo " Transformation:{$f['Transformation']} (".self::transformationName($f['Transformation']).")".PHP_EOL;
                 if (isset($f['PrecinctSizes'])) {
                     $sizes = array();
                     foreach ($f['PrecinctSizes'] as $pp) {
