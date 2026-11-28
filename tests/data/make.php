@@ -1,0 +1,116 @@
+<?php
+/*
+ * generates the synthetic test data in this directory
+ * (ITU-T T.800 | ISO/IEC 15444-1: Annex A codestream, Annex I JP2 boxes)
+ * usage: php tests/data/make.php
+ *   every run writes the same bytes. No library code is used.
+ *   tests/run.php includes this file and compares makeFiles() with the files.
+ *
+ * the tile-part bitstreams are dummies (no 0xFF bytes), nothing here decodes.
+ */
+
+$dir = dirname(__FILE__);
+
+function jp2Marker($code, $payload) {
+    return pack('nn', $code, strlen($payload) + 2).$payload;
+}
+function jp2Box($type, $content) {
+    return pack('N', strlen($content) + 8).$type.$content;
+}
+function dummyBitstream($size, $seed) {
+    $out = '';
+    for ($i = 0 ; $i < $size ; $i++) {
+        $out .= chr(($seed * 17 + $i * 5) % 0xF0); // never 0xFF
+    }
+    return $out;
+}
+// tile-part: SOT (Psot = whole tile-part, or 0), header markers, SOD, bitstream
+function tilePart($isot, $tpsot, $tnsot, $markers, $bitstream, $psotZero = false) {
+    $body = $markers."\xFF\x93".$bitstream;
+    $psot = $psotZero ? 0 : 12 + strlen($body);
+    return jp2Marker(0xFF90, pack('nNCC', $isot, $psot, $tpsot, $tnsot)).$body;
+}
+
+/*
+ * codestream of full.jp2: 5x3 image, 3x3 tiles (2 tiles), 3 components
+ * (the 3rd: 8 bit signed, subsampled 2x2), every marker IO_JPEG2000 reads
+ */
+function fullCodestream() {
+    $siz = pack('nNNNNNNNNn', 0, 5, 3, 0, 0, 3, 3, 0, 0, 3)."\x07\x01\x01"."\x07\x01\x01"."\x87\x02\x02";
+    // Scod 7: precincts, SOP, EPH; RPCL, 2 layers, MCT; 1 level, code-block 32x16, 5-3, precincts 32x64 128x256
+    $cod = "\x07\x02".pack('n', 2)."\x01"."\x01\x03\x02\x00\x01"."\x65\x87";
+    $coc = "\x02"."\x00"."\x00\x04\x04\x40\x00";               // component 2: 0 levels, 64x64, style 0x40, 9-7
+    $qcd = "\x42".pack('nnnn', (8 << 11) | 1000, (9 << 11) | 0, (9 << 11) | 2047, (10 << 11) | 5); // scalar expounded, guard 2
+    $qcc = "\x01"."\x20"."\x48\x50\x50\x58";                   // component 1: no quantization, guard 1
+    $rgn = "\x02\x00\x05";                                     // component 2, implicit, shift 5
+    $poc = "\x00\x00".pack('n', 1)."\x02\x03\x01";             // RSpoc CSpoc LYEpoc REpoc CEpoc Ppoc
+    $crg = pack('nnnnnn', 0, 0, 32768, 0, 0, 32768);
+    $cap = pack('N', 0x00020000).pack('n', 0x0003);            // Pcap (Part 15), Ccap15
+    $tp = [tilePart(0, 0, 2, jp2Marker(0xFF58, "\x00\x05\x06"), dummyBitstream(9, 1)),           // PLT (raw)
+           tilePart(0, 1, 2, jp2Marker(0xFF52, "\x00\x00".pack('n', 1)."\x00"."\x00\x02\x02\x00\x01").
+                             jp2Marker(0xFF64, "\x00\x01tile comment"), dummyBitstream(4, 2)),  // COD, COM
+           tilePart(1, 0, 1, '', dummyBitstream(7, 3), true)];                                 // Psot 0
+    // TLM: Ttlm 8 bits, Ptlm 32 bits (lengths of the tile-parts)
+    $tlm = "\x00\x50".pack('CN', 0, strlen($tp[0])).pack('CN', 0, strlen($tp[1])).pack('CN', 1, strlen($tp[2]));
+    return "\xFF\x4F".jp2Marker(0xFF51, $siz).jp2Marker(0xFF50, $cap).jp2Marker(0xFF52, $cod)
+        .jp2Marker(0xFF53, $coc).jp2Marker(0xFF5C, $qcd).jp2Marker(0xFF5D, $qcc).jp2Marker(0xFF5E, $rgn)
+        .jp2Marker(0xFF5F, $poc).jp2Marker(0xFF55, $tlm).jp2Marker(0xFF63, $crg)
+        .jp2Marker(0xFF60, "\x00rawppm")                       // PPM (raw)
+        .jp2Marker(0xFF6F, "\x01\x02\x03")                     // unknown marker (raw)
+        .jp2Marker(0xFF64, "\x00\x01synthetic codestream")     // COM Latin-1
+        .jp2Marker(0xFF64, "\x00\x00\x01\x02\x03")             // COM binary
+        .implode('', $tp)."\xFF\xD9";
+}
+
+// 1 component 4x2, 1 tile, QCD scalar derived
+function rawCodestream() {
+    $siz = pack('nNNNNNNNNn', 0, 4, 2, 0, 0, 4, 2, 0, 0, 1)."\x0B\x01\x01"; // 12 bit
+    $cod = "\x00\x00".pack('n', 1)."\x00"."\x02\x02\x02\x00\x00";           // LRCP, 2 levels, 16x16, 9-7
+    $qcd = "\x21".pack('n', (13 << 11) | 100);                               // scalar derived, guard 1
+    return "\xFF\x4F".jp2Marker(0xFF51, $siz).jp2Marker(0xFF52, $cod).jp2Marker(0xFF5C, $qcd)
+        .jp2Marker(0xFF64, "\x00\x01raw j2k")
+        .tilePart(0, 0, 1, '', dummyBitstream(11, 4))."\xFF\xD9";
+}
+
+function makeFiles() {
+    $files = [];
+    $sig = "\x00\x00\x00\x0CjP  \x0D\x0A\x87\x0A";
+    $ftyp = jp2Box('ftyp', 'jp2 '.pack('N', 0).'jp2 '.'jpx ');
+    $icc = str_pad(pack('N', 128)."none".pack('CC', 2, 0x10)."\0\0"."mntr"."RGB "."XYZ ", 128, "\0"); // header only
+    $jp2h = jp2Box('jp2h',
+        jp2Box('ihdr', pack('NNnCCCC', 3, 5, 3, 0xFF, 7, 0, 1))          // BPC varies, IPR 1
+        .jp2Box('bpcc', "\x07\x07\x87")
+        .jp2Box('colr', "\x01\x00\x00".pack('N', 16))                     // enumerated sRGB
+        .jp2Box('colr', "\x02\xFF\x01".$icc)                              // restricted ICC, PREC -1, APPROX 1
+        .jp2Box('pclr', pack('nC', 2, 2)."\x07\x8F"."\x10".pack('n', 0x1234)."\x20".pack('n', 0xFFFF))
+        .jp2Box('cmap', pack('nCC', 0, 1, 0).pack('nCC', 0, 1, 1).pack('nCC', 1, 0, 0))
+        .jp2Box('cdef', pack('n', 3).pack('nnn', 0, 0, 1).pack('nnn', 1, 0, 2).pack('nnn', 2, 1, 0))
+        .jp2Box('res ', jp2Box('resc', pack('nnnncc', 3937, 1, 7874, 2, 0, 0))     // 100 dpi
+                       .jp2Box('resd', pack('nnnncc', 1181, 1, 11811, 10, 1, 0)))); // 300 dpi, 30 dpi
+    $uuid = "\x01\x23\x45\x67\x89\xAB\xCD\xEF\xFE\xDC\xBA\x98\x76\x54\x32\x10";
+    $files['full.jp2'] = $sig.$ftyp.$jp2h
+        .jp2Box('xml ', "<?xml version=\"1.0\"?><x/>")
+        .jp2Box('uuid', $uuid."uuid data")
+        .jp2Box('uinf', jp2Box('ulst', pack('n', 1).$uuid).jp2Box('url ', "\x00\x00\x00\x01http://example.com/\0"))
+        .jp2Box('free', "unknown box")
+        .jp2Box('jp2c', fullCodestream());
+    $files['raw.j2k'] = rawCodestream();
+    // XLBox (64-bit length) for ftyp and jp2h, LBox 0 (to the end) for jp2c
+    $xl = function ($type, $content) {
+        return pack('N', 1).$type.pack('NN', 0, strlen($content) + 16).$content;
+    };
+    $files['xlbox.jp2'] = $sig.$xl('ftyp', 'jp2 '.pack('N', 0).'jp2 ')
+        .$xl('jp2h', jp2Box('ihdr', pack('NNnCCCC', 2, 4, 1, 11, 7, 0, 0)).jp2Box('colr', "\x01\x00\x00".pack('N', 17)))
+        .pack('N', 0).'jp2c'.rawCodestream();
+    // cut in the bitstream of the 1st tile-part, and in the main header
+    $cs = fullCodestream();
+    $files['truncated.jp2'] = substr($files['full.jp2'], 0, strlen($files['full.jp2']) - strlen($cs) + strpos($cs, "\xFF\x93") + 5);
+    $files['truncated.j2k'] = substr($files['raw.j2k'], 0, 30);
+    return $files;
+}
+
+if (realpath($_SERVER['SCRIPT_FILENAME']) === realpath(__FILE__)) {
+    foreach (makeFiles() as $name => $data) {
+        file_put_contents("$dir/$name", $data);
+    }
+}
