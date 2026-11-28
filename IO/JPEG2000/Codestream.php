@@ -42,6 +42,21 @@ class IO_JPEG2000_Codestream {
     );
     static $progressionName = array(0 => 'LRCP', 1 => 'RLCP', 2 => 'RPCL', 3 => 'PCRL', 4 => 'CPRL');
     static $quantizationName = array(0 => 'none', 1 => 'scalar derived', 2 => 'scalar expounded');
+    // Rsiz bits 0-11 (T.800 Table A.10), the others are made by profileName()
+    static $profileName = array(
+        0x0001 => 'Profile 0', 0x0002 => 'Profile 1', 0x0003 => '2k Digital Cinema', 0x0004 => '4k Digital Cinema',
+        0x0005 => 'Scalable 2k Digital Cinema', 0x0006 => 'Scalable 4k Digital Cinema', 0x0007 => 'Long-term storage',
+        0x0FFF => 'profile in PRF');
+    // Rsiz bits 0-11 with bit 15 set (T.801 | ISO/IEC 15444-2 Table A.2)
+    static $part2CapabilityName = array(
+        0 => 'variable DC offset', 1 => 'variable scalar quantization', 2 => 'trellis coded quantization',
+        3 => 'visual masking', 4 => 'single sample overlap', 5 => 'arbitrary decomposition style',
+        6 => 'arbitrary transformation kernel', 7 => 'whole sample symmetric transformation kernel',
+        8 => 'multiple component transformation', 9 => 'non-linear point transformation',
+        10 => 'arbitrary shaped region of interest', 11 => 'precinct-dependent quantization');
+    // code-block style bits 0-5 (T.800 Table A.19)
+    static $codeBlockStyleName = array(0x01 => 'BYPASS', 0x02 => 'RESET', 0x04 => 'RESTART', 0x08 => 'CAUSAL',
+                                       0x10 => 'ERTERM', 0x20 => 'SEGMARK');
 
     static function markerName($marker) {
         return isset(self::$markerName[$marker]) ? self::$markerName[$marker] : sprintf('0x%04X', $marker);
@@ -357,6 +372,106 @@ class IO_JPEG2000_Codestream {
         }
         return "ATK index $transformation";
     }
+    /*
+     * meaning of Rsiz ('' for 0: no restriction)
+     *   T.800 Table A.10 (profiles, bit 14: CAP), T.801 | ISO/IEC 15444-2 Table A.2 (bit 15)
+     */
+    static function rsizString($rsiz) {
+        $items = array();
+        if ($rsiz & 0x8000) {
+            $caps = array();
+            foreach (self::$part2CapabilityName as $bit => $name) {
+                if ($rsiz & (1 << $bit)) {
+                    $caps[] = $name;
+                }
+            }
+            $items[] = 'Part 2'.(count($caps) ? ': '.implode(', ', $caps) : '');
+        } elseif ($rsiz & 0x3000) {
+            $items[] = 'reserved';
+        } elseif ($rsiz & 0x0FFF) {
+            $items[] = self::profileName($rsiz & 0x0FFF);
+        }
+        if ($rsiz & 0x4000) {
+            $items[] = 'extended capabilities in CAP';
+        }
+        return implode(', ', $items);
+    }
+    static function profileName($p) {
+        if (isset(self::$profileName[$p])) {
+            return self::$profileName[$p];
+        }
+        $kind = $p >> 8;
+        $sub = ($p >> 4) & 0x0F;
+        $main = $p & 0x0F;
+        if ((($kind === 1) || ($kind === 2)) && ($sub === 0)) {
+            return 'Broadcast Contribution '.(($kind === 1) ? 'Single Tile' : 'Multi-tile')." Mainlevel $main";
+        }
+        if (($p === 0x0306) || ($p === 0x0307)) {
+            return "Broadcast Contribution Multi-tile Reversible Mainlevel $main";
+        }
+        $imf = array(4 => '2k IMF Single Tile Lossy', 5 => '4k IMF Single Tile Lossy', 6 => '8k IMF Single Tile Lossy',
+                     7 => '2k IMF Single/Multi Tile Reversible', 8 => '4k IMF Single/Multi Tile Reversible',
+                     9 => '8k IMF Single/Multi Tile Reversible');
+        if (isset($imf[$kind])) {
+            return "{$imf[$kind]} Sublevel $sub Mainlevel $main";
+        }
+        return 'reserved';
+    }
+    /*
+     * CAP fields => array(part => Ccap) for each Pcap_i set (T.800 A.5.2), Ccap null if missing
+     */
+    static function capabilities($f) {
+        $caps = array();
+        $k = 0;
+        for ($part = 1; $part <= 32; $part++) {
+            if ($f['Pcap'] & self::pcapBit($part)) {
+                $caps[$part] = isset($f['Ccap'][$k]) ? $f['Ccap'][$k] : null;
+                $k++;
+            }
+        }
+        return $caps;
+    }
+    /*
+     * Ccap15 (T.814 | ISO/IEC 15444-15 Table A.2, A.3)
+     */
+    static function ccap15String($c) {
+        $set = array(0 => 'HTONLY', 1 => 'reserved', 2 => 'HTDECLARED', 3 => 'MIXED');
+        $p = $c & 0x1F;
+        $magb = ($p === 0) ? 8 : (($p < 20) ? $p + 8 : (($p < 31) ? 4 * ($p - 19) + 27 : 74));
+        return implode(' ', array($set[$c >> 14], ($c & 0x2000) ? 'MULTIHT' : 'SINGLEHT', ($c & 0x1000) ? 'RGN' : 'RGNFREE',
+                                  ($c & 0x0800) ? 'HETEROGENEOUS' : 'HOMOGENEOUS', ($c & 0x0020) ? 'HTIRV' : 'HTREV',
+                                  "MAGB $magb"));
+    }
+    static function capabilitiesString($f) {
+        $items = array();
+        foreach (self::capabilities($f) as $part => $ccap) {
+            $items[] = "Part $part".((($part === 15) && ! is_null($ccap)) ? ' ('.self::ccap15String($ccap).')' : '');
+        }
+        return implode(', ', $items);
+    }
+    /*
+     * code-block style of SPcod / SPcoc ('' for 0)
+     *   bit 6 = 0: T.800 Table A.19
+     *   bit 6 = 1: HT code-blocks, bit 7 = 1: HT or T.800 code-blocks (T.814 | ISO/IEC 15444-15 A.4, Table A.3, A.4)
+     */
+    static function codeBlockStyleString($style) {
+        if (($style & 0x40) === 0) {
+            $names = array();
+            $bits = 0x3F;
+        } elseif (($style & 0x80) === 0) {
+            $names = array('HT');
+            $bits = 0x08;  // CAUSAL only (Table A.3)
+        } else {
+            $names = array('HT or Part 1');
+            $bits = 0x3A;  // RESET, CAUSAL, ERTERM, SEGMARK (Table A.4)
+        }
+        foreach (self::$codeBlockStyleName as $bit => $name) {
+            if ($style & $bits & $bit) {
+                $names[] = $name;
+            }
+        }
+        return implode(', ', $names);
+    }
     function parseQuantization($bit, $length) {
         $s = $bit->getUI8();
         $f = array('Style' => $s & 0x1F, 'GuardBits' => $s >> 5, 'StepSizes' => array());
@@ -539,7 +654,12 @@ class IO_JPEG2000_Codestream {
         $siz = $this->getMarker('SIZ');
         if (! is_null($siz) && ! is_null($siz['fields'])) {
             $s = $siz['fields'];
-            $info['Profile'] = sprintf('0x%04X', $s['Rsiz']);
+            $rsiz = self::rsizString($s['Rsiz']);
+            $info['Profile'] = sprintf('0x%04X', $s['Rsiz']).(($rsiz === '') ? '' : " ($rsiz)");
+            $cap = $this->getMarker('CAP');
+            if (! is_null($cap) && ! is_null($cap['fields'])) {
+                $info['Capabilities'] = self::capabilitiesString($cap['fields']);
+            }
             $info['Width'] = $s['Xsiz'] - $s['XOsiz'];
             $info['Height'] = $s['Ysiz'] - $s['YOsiz'];
             $info['Components'] = array();
@@ -564,6 +684,9 @@ class IO_JPEG2000_Codestream {
             $info['MCT'] = $c['MCT'];
             $info['Levels'] = ($c['Levels'] & 0x80) ? self::levelsString($c['Levels']) : $c['Levels'];
             $info['CodeBlock'] = (1 << ($c['xcb'] + 2)).'x'.(1 << ($c['ycb'] + 2));
+            if ($c['CodeBlockStyle'] !== 0) {
+                $info['CodeBlockStyle'] = self::codeBlockStyleString($c['CodeBlockStyle']);
+            }
             $info['Wavelet'] = self::transformationName($c['Transformation']);
             $info['SOP'] = ($c['Scod'] >> 1) & 1;
             $info['EPH'] = ($c['Scod'] >> 2) & 1;
@@ -619,7 +742,9 @@ class IO_JPEG2000_Codestream {
         if (! is_null($f)) {
             switch ($m['name']) {
             case 'SIZ':
-                echo "{$in}Rsiz:".sprintf('0x%04X', $f['Rsiz'])." Xsiz:{$f['Xsiz']} Ysiz:{$f['Ysiz']} XOsiz:{$f['XOsiz']} YOsiz:{$f['YOsiz']}".PHP_EOL;
+                $rsiz = self::rsizString($f['Rsiz']);
+                echo "{$in}Rsiz:".sprintf('0x%04X', $f['Rsiz']).(($rsiz === '') ? '' : " ($rsiz)");
+                echo " Xsiz:{$f['Xsiz']} Ysiz:{$f['Ysiz']} XOsiz:{$f['XOsiz']} YOsiz:{$f['YOsiz']}".PHP_EOL;
                 echo "{$in}XTsiz:{$f['XTsiz']} YTsiz:{$f['YTsiz']} XTOsiz:{$f['XTOsiz']} YTOsiz:{$f['YTOsiz']} Csiz:{$f['Csiz']}".PHP_EOL;
                 foreach ($f['Components'] as $i => $c) {
                     echo "{$in}[$i] depth:".(($c['Ssiz'] & 0x7F) + 1).(($c['Ssiz'] & 0x80) ? ' signed' : ' unsigned');
@@ -637,7 +762,8 @@ class IO_JPEG2000_Codestream {
                     echo "{$in}Ccoc:{$f['Ccoc']} Scoc:{$f['Scoc']}".PHP_EOL;
                 }
                 echo "{$in}Levels:".self::levelsString($f['Levels'], $inTilePart)." CodeBlock:".(1 << ($f['xcb'] + 2))."x".(1 << ($f['ycb'] + 2));
-                echo sprintf(" CodeBlockStyle:0x%02X", $f['CodeBlockStyle']);
+                $style = self::codeBlockStyleString($f['CodeBlockStyle']);
+                echo sprintf(" CodeBlockStyle:0x%02X", $f['CodeBlockStyle']).(($style === '') ? '' : " ($style)");
                 echo " Transformation:{$f['Transformation']} (".self::transformationName($f['Transformation']).")".PHP_EOL;
                 if (isset($f['PrecinctSizes'])) {
                     $sizes = array();
@@ -663,6 +789,16 @@ class IO_JPEG2000_Codestream {
             case 'COM':
                 echo "{$in}Rcom:{$f['Rcom']} ";
                 echo ($f['Rcom'] === 1) ? $f['Ccom'] : "(".strlen($f['Ccom'])." bytes)";
+                echo PHP_EOL;
+                break;
+            case 'CAP':
+                echo "{$in}Pcap:".sprintf('0x%08X', $f['Pcap']);
+                foreach (self::capabilities($f) as $part => $ccap) {
+                    echo " Ccap$part:".(is_null($ccap) ? '-' : sprintf('0x%04X', $ccap));
+                    if (($part === 15) && ! is_null($ccap)) {
+                        echo " (".self::ccap15String($ccap).")";
+                    }
+                }
                 echo PHP_EOL;
                 break;
             case 'TLM':

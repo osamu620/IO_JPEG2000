@@ -391,7 +391,8 @@ check("EOC", array(true, ''), array($cs->eoc, $cs->trailing));
 check("full.jp2 info", array('Format' => 'JP2', 'Compatibility' => 'jp2 ,jpx ', 'ColourSpace' => 'sRGB', 'Palette' => '2 entries',
       'Alpha' => 'opacity', 'CaptureResolution' => '100.00x100.00 dpi',
       'DisplayResolution' => sprintf('%.2fx%.2f dpi', 11811 / 10 * 0.0254, 11810 * 0.0254),
-      'OtherBoxes' => 'xml ,uuid,uinf,free', 'Profile' => '0x0000', 'Width' => 5, 'Height' => 3,
+      'OtherBoxes' => 'xml ,uuid,uinf,free', 'Profile' => '0x0000',
+      'Capabilities' => 'Part 15 (HTONLY SINGLEHT RGNFREE HOMOGENEOUS HTREV MAGB 11)', 'Width' => 5, 'Height' => 3,
       'Components' => array(array('Depth' => 8, 'Signed' => 0, 'XRsiz' => 1, 'YRsiz' => 1), array('Depth' => 8, 'Signed' => 0, 'XRsiz' => 1, 'YRsiz' => 1),
                             array('Depth' => 8, 'Signed' => 1, 'XRsiz' => 2, 'YRsiz' => 2)),
       'TileWidth' => 3, 'TileHeight' => 3, 'Tiles' => 2, 'Progression' => 'RPCL', 'Layers' => 2, 'MCT' => 1, 'Levels' => 1,
@@ -458,6 +459,32 @@ check("PRF", array(array(), array('SOC', 'SIZ', 'PRF', 'COD', 'QCD', 'COM'), arr
       array($cs->warnings, markerNames($cs->mainHeader), $cs->getMarker('PRF')['fields'], md5($cs->build())));
 $cs = parseJ2(htCodestream())->getCodestream();
 check("CPF", array(array(), array('Pcpf' => array(1), 'CPFnum' => 0)), array($cs->warnings, $cs->getMarker('CPF')['fields']));
+// HTJ2K: Rsiz (T.800 Table A.10), CAP Ccap15 (T.814 Table A.2), code-block style (T.814 A.4) in dump() and getInfo()
+ob_start();
+$cs->dump();
+$out = ob_get_clean();
+foreach (array("    Rsiz:0x4000 (extended capabilities in CAP) Xsiz:8 Ysiz:4 XOsiz:0 YOsiz:0\n",
+               "    Pcap:0x00020000 Ccap15:0xC023 (MIXED SINGLEHT RGNFREE HOMOGENEOUS HTIRV MAGB 11)\n",
+               "    Levels:2 CodeBlock:64x64 CodeBlockStyle:0x40 (HT) Transformation:0 (9-7 irreversible)\n",
+               "    Levels:2 CodeBlock:64x64 CodeBlockStyle:0xC2 (HT or Part 1, RESET) Transformation:0 (9-7 irreversible)\n",
+               "    Levels:2 CodeBlock:64x64 CodeBlockStyle:0x48 (HT, CAUSAL) Transformation:0 (9-7 irreversible)\n",
+               "    Pcpf:[1] CPFnum:0\n") as $line) {
+    check("HTJ2K dump has ".json_encode($line), 1, substr_count($out, $line));
+}
+$info = $cs->getInfo();
+check("HTJ2K info", array('0x4000 (extended capabilities in CAP)', 'Part 15 (MIXED SINGLEHT RGNFREE HOMOGENEOUS HTIRV MAGB 11)', 'HT'),
+      array($info['Profile'], $info['Capabilities'], $info['CodeBlockStyle']));
+check("rsizString", array('', 'Profile 1', '4k IMF Single Tile Lossy Sublevel 2 Mainlevel 5', 'Broadcast Contribution Multi-tile Mainlevel 3',
+                          'profile in PRF', 'Part 2: variable DC offset, arbitrary decomposition style, arbitrary transformation kernel',
+                          'Part 2: arbitrary decomposition style, extended capabilities in CAP', 'reserved'),
+      array_map(array('IO_JPEG2000_Codestream', 'rsizString'), array(0, 2, 0x0525, 0x0203, 0x0FFF, 0x8061, 0xC020, 0x1000)));
+check("capabilities", array(2 => 0x4000, 15 => 0x0025),
+      IO_JPEG2000_Codestream::capabilities(array('Pcap' => 0x40020000, 'Ccap' => array(0x4000, 0x0025))));
+check("ccap15String MAGB", array('HTONLY SINGLEHT RGNFREE HOMOGENEOUS HTREV MAGB 8', 'HTDECLARED MULTIHT RGN HETEROGENEOUS HTIRV MAGB 31',
+                                 'HTONLY SINGLEHT RGNFREE HOMOGENEOUS HTREV MAGB 74'),
+      array_map(array('IO_JPEG2000_Codestream', 'ccap15String'), array(0, 0xB834, 0x001F)));
+check("codeBlockStyleString", array('', 'BYPASS, RESTART, SEGMARK', 'HT', 'HT or Part 1, RESET, CAUSAL, ERTERM, SEGMARK'),
+      array_map(array('IO_JPEG2000_Codestream', 'codeBlockStyleString'), array(0, 0x25, 0x45, 0xFF)));
 check("wordsToNumber", array(4095 + 2 + (3 << 16) + (4 << 32), null),
       array(IO_JPEG2000_Codestream::wordsToNumber(array(2, 3, 4), 4095), IO_JPEG2000_Codestream::wordsToNumber(array(1, 1, 1, 1), 4095)));
 check("levelsString", array('5', '129 (DFS index 1)', '255 (ADS index 127)', '128 (reserved)'),
@@ -563,7 +590,8 @@ foreach (array("Box:jP   offset:0 length:12\n    Signature:0x0D0A870A\n",
                "        Scod:7 (precincts:1 SOP:1 EPH:1) Progression:RPCL Layers:2 MCT:1\n",
                "        Levels:1 CodeBlock:32x16 CodeBlockStyle:0x00 Transformation:1 (5-3 reversible)\n",
                "        Precincts: 32x64 128x256\n",
-               "        Levels:0 CodeBlock:64x64 CodeBlockStyle:0x40 Transformation:0 (9-7 irreversible)\n",
+               "        Levels:0 CodeBlock:64x64 CodeBlockStyle:0x40 (HT) Transformation:0 (9-7 irreversible)\n",
+               "        Pcap:0x00020000 Ccap15:0x0003 (HTONLY SINGLEHT RGNFREE HOMOGENEOUS HTREV MAGB 11)\n",
                "        StepSizes(exponent/mantissa): 8/1000 9/0 9/2047 10/5\n",
                "        StepSizes(exponent): 9 10 10 11\n",
                "        Ztlm:0 Stlm:0x50\n",
