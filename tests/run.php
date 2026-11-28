@@ -418,6 +418,16 @@ $info = $j->getInfo();
 check("raw.j2k info", array('J2K (codestream)', 'LRCP', '9-7 irreversible', '16x16', 2, array(array('Depth' => 12, 'Signed' => 0, 'XRsiz' => 1, 'YRsiz' => 1))),
       array($info['Format'], $info['Progression'], $info['Wavelet'], $info['CodeBlock'], $info['Levels'], $info['Components']));
 check("raw.j2k no boxes", array(array(), null, null), array($j->findAll('jp2h/colr'), $j->find('jp2h'), $j->getICCProfile()));
+// XTsiz 0 (not allowed, T.800 Table A.9): getInfo() has no Tiles instead of dividing by zero
+$j = parseJ2(substr_replace(rawCodestream(), pack('N', 0), 2 + 4 + 2 + 16, 4));
+try {
+    $info = $j->getInfo();
+    $err = null;
+} catch (Throwable $e) {
+    $info = array();
+    $err = get_class($e).': '.$e->getMessage();
+}
+check("getInfo with XTsiz 0", array(null, 0, false), array($err, $info['TileWidth'], isset($info['Tiles'])));
 
 // Part 2: a DFS index in Levels (T.801 Table A.9), an ATK index in Transformation (T.801 Table A.10)
 $cs = new IO_JPEG2000_Codestream();

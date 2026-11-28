@@ -521,8 +521,10 @@ class IO_JPEG2000_Codestream {
             }
             $info['TileWidth'] = $s['XTsiz'];
             $info['TileHeight'] = $s['YTsiz'];
-            $info['Tiles'] = (int) (ceil(($s['Xsiz'] - $s['XTOsiz']) / $s['XTsiz']) *
-                                    ceil(($s['Ysiz'] - $s['YTOsiz']) / $s['YTsiz']));
+            if (($s['XTsiz'] > 0) && ($s['YTsiz'] > 0)) {  // 0 is not allowed (T.800 Table A.9), and divides by zero
+                $info['Tiles'] = (int) (ceil(($s['Xsiz'] - $s['XTOsiz']) / $s['XTsiz']) *
+                                        ceil(($s['Ysiz'] - $s['YTOsiz']) / $s['YTsiz']));
+            }
         }
         $cod = $this->getMarker('COD');
         if (! is_null($cod) && ! is_null($cod['fields'])) {
