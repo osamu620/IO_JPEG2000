@@ -180,5 +180,464 @@ foreach (glob($root.'/test/*.{jp2,j2k}', GLOB_BRACE) as $file) {
     check(basename($file).' rebuild', true, $j->build() === $data);
 }
 
+/*
+ * synthetic test data (tests/data, made by tests/data/make.php)
+ */
+function checkThrows($name, $pattern, $func) {
+    try {
+        $func();
+        check($name, "exception matching $pattern", 'no exception');
+    } catch (Exception $e) {
+        check($name, 1, preg_match($pattern, get_class($e).': '.$e->getMessage()));
+    }
+}
+
+// runs php with the same include_path; [exit status, stdout, stderr] (exit -1 on timeout)
+function runPHP($args, $timeout = 60) {
+    global $root;
+    $cmd = array_merge(array(PHP_BINARY, '-d', 'include_path='.get_include_path(), '-d', 'error_reporting=E_ALL',
+                             '-d', 'display_errors=stderr', '-d', 'log_errors=0'), $args);
+    $proc = proc_open($cmd, array(1 => array('pipe', 'w'), 2 => array('pipe', 'w')), $pipes, $root);
+    stream_set_blocking($pipes[1], false);
+    stream_set_blocking($pipes[2], false);
+    $out = $err = '';
+    $start = microtime(true);
+    while (true) {
+        $out .= stream_get_contents($pipes[1]);
+        $err .= stream_get_contents($pipes[2]);
+        $status = proc_get_status($proc);
+        if (! $status['running']) {
+            $out .= stream_get_contents($pipes[1]);
+            $err .= stream_get_contents($pipes[2]);
+            proc_close($proc);
+            return array($status['exitcode'], $out, $err);
+        }
+        if (microtime(true) - $start > $timeout) {
+            proc_terminate($proc, 9);
+            proc_close($proc);
+            return array(-1, $out, $err."timeout");
+        }
+        usleep(10000);
+    }
+}
+
+function parseJ2($data) {
+    $j = new IO_JPEG2000();
+    $j->parse($data);
+    return $j;
+}
+// box tree as nested types
+function boxTree($boxes) {
+    $tree = array();
+    foreach ($boxes as $box) {
+        $tree[] = is_null($box->boxes) ? $box->type : array($box->type => boxTree($box->boxes));
+    }
+    return $tree;
+}
+function markerNames($markers) {
+    return array_map(function ($m) { return $m['name']; }, $markers);
+}
+// drop data so that build() makes boxes and markers from fields (where it can)
+function dropData($j) {
+    $walk = function ($boxes) use (&$walk) {
+        foreach ($boxes as $box) {
+            if (! is_null($box->boxes)) {
+                $walk($box->boxes);
+            } elseif (! is_null($box->fields) && ! in_array($box->type, array('pclr', 'cmap', 'ulst'), true)) {
+                $box->data = null;
+            }
+        }
+    };
+    if ($j->isJP2()) {
+        $walk($j->boxes);
+    }
+    $cs = $j->getCodestream();
+    $buildable = array('SIZ', 'COD', 'COC', 'QCD', 'QCC', 'RGN', 'COM', 'SOT');
+    foreach ($cs->mainHeader as $i => $m) {
+        if (in_array($m['name'], $buildable, true)) {
+            $cs->mainHeader[$i]['data'] = null;
+        }
+    }
+    foreach ($cs->tileParts as $i => $tp) {
+        foreach ($tp['markers'] as $k => $m) {
+            if (in_array($m['name'], $buildable, true)) {
+                $cs->tileParts[$i]['markers'][$k]['data'] = null;
+            }
+        }
+    }
+}
+function dumpJ2($j, $opts) {
+    ob_start();
+    try {
+        $j->dump($opts);
+        $err = null;
+    } catch (Throwable $e) {
+        $err = get_class($e).': '.$e->getMessage();
+    }
+    return array(ob_get_clean(), $err);
+}
+
+$dataDir = dirname(__FILE__).'/data';
+require_once $dataDir.'/make.php';
+$madeFiles = makeFiles();
+foreach ($madeFiles as $name => $bytes) {
+    check("data $name is made by make.php", md5($bytes), md5_file("$dataDir/$name"));
+}
+$names = array_keys($madeFiles);
+sort($names);
+check("data files", $names, array_values(array_diff(array_map('basename', glob("$dataDir/*")), array('make.php'))));
+$validFiles = array('full.jp2', 'xlbox.jp2', 'raw.j2k');
+
+// full.jp2: boxes
+$full = file_get_contents("$dataDir/full.jp2");
+$j = parseJ2($full);
+check("full.jp2 warnings", array(array(), array()), array($j->warnings, $j->getCodestream()->warnings));
+check("full.jp2 box tree", array('jP  ', 'ftyp', array('jp2h' => array('ihdr', 'bpcc', 'colr', 'colr', 'pclr', 'cmap', 'cdef',
+                                                                      array('res ' => array('resc', 'resd')))),
+                                 'xml ', 'uuid', array('uinf' => array('ulst', 'url ')), 'free', 'jp2c'),
+      boxTree($j->boxes));
+$uuid = '0123456789abcdeffedcba9876543210';
+$colrs = $j->findAll('jp2h/colr');
+$icc = substr($colrs[1]->data, 3);
+check("full.jp2 box fields", array(
+        'jP  ' => array('Signature' => 0x0D0A870A),
+        'ftyp' => array('BR' => 'jp2 ', 'MinV' => 0, 'CL' => array('jp2 ', 'jpx ')),
+        'ihdr' => array('HEIGHT' => 3, 'WIDTH' => 5, 'NC' => 3, 'BPC' => 0xFF, 'C' => 7, 'UnkC' => 0, 'IPR' => 1),
+        'bpcc' => array('BPC' => array(7, 7, 0x87)),
+        'colr' => array(array('METH' => 1, 'PREC' => 0, 'APPROX' => 0, 'EnumCS' => 16),
+                        array('METH' => 2, 'PREC' => -1, 'APPROX' => 1, 'ICC' => $icc)),
+        'pclr' => array('NE' => 2, 'NPC' => 2, 'B' => array(7, 0x8F), 'Entries' => array(array(0x10, 0x1234), array(0x20, 0xFFFF))),
+        'cmap' => array('Channels' => array(array('CMP' => 0, 'MTYP' => 1, 'PCOL' => 0), array('CMP' => 0, 'MTYP' => 1, 'PCOL' => 1),
+                                            array('CMP' => 1, 'MTYP' => 0, 'PCOL' => 0))),
+        'cdef' => array('Channels' => array(array('Cn' => 0, 'Typ' => 0, 'Asoc' => 1), array('Cn' => 1, 'Typ' => 0, 'Asoc' => 2),
+                                            array('Cn' => 2, 'Typ' => 1, 'Asoc' => 0))),
+        'resc' => array('VR_N' => 3937, 'VR_D' => 1, 'HR_N' => 7874, 'HR_D' => 2, 'VR_E' => 0, 'HR_E' => 0),
+        'resd' => array('VR_N' => 1181, 'VR_D' => 1, 'HR_N' => 11811, 'HR_D' => 10, 'VR_E' => 1, 'HR_E' => 0),
+        'xml ' => array('XML' => '<?xml version="1.0"?><x/>'),
+        'uuid' => array('UUID' => $uuid, 'Data' => 'uuid data'),
+        'ulst' => array('UUIDs' => array($uuid)),
+        'url ' => array('VERS' => 0, 'FLAG' => 1, 'LOC' => 'http://example.com/'),
+        'free' => null),
+      array('jP  ' => $j->find('jP  ')->fields, 'ftyp' => $j->find('ftyp')->fields, 'ihdr' => $j->find('jp2h/ihdr')->fields,
+            'bpcc' => $j->find('jp2h/bpcc')->fields, 'colr' => array($colrs[0]->fields, $colrs[1]->fields),
+            'pclr' => $j->find('jp2h/pclr')->fields, 'cmap' => $j->find('jp2h/cmap')->fields, 'cdef' => $j->find('jp2h/cdef')->fields,
+            'resc' => $j->find('jp2h/res /resc')->fields, 'resd' => $j->find('jp2h/res /resd')->fields,
+            'xml ' => $j->find('xml ')->fields, 'uuid' => $j->find('uuid')->fields, 'ulst' => $j->find('uinf/ulst')->fields,
+            'url ' => $j->find('uinf/url ')->fields, 'free' => $j->find('free')->fields));
+check("full.jp2 ICC profile", array(128, 'mntr', 'RGB ', $icc), array(strlen($icc), substr($icc, 12, 4), substr($icc, 16, 4), $j->getICCProfile()));
+check("full.jp2 free box data", 'unknown box', $j->find('free')->data);
+$res = $j->find('jp2h/res /resd')->resolutionDPI();
+check("full.jp2 resd dpi", array(11811 / 10 * 0.0254, 1181 * 10 * 0.0254), array($res['Horizontal'], $res['Vertical']));
+check("full.jp2 box offsets", array(0, 12, 36, 44), array($j->boxes[0]->offset, $j->boxes[1]->offset, $j->boxes[2]->offset,
+                                                         $j->find('jp2h/ihdr')->offset));
+$jp2c = $j->find('jp2c');
+check("full.jp2 jp2c", array(strlen($full) - strlen(fullCodestream()) - 8, strlen(fullCodestream()) + 8, fullCodestream()),
+      array($jp2c->offset, $jp2c->length, $jp2c->data));
+
+// full.jp2: codestream
+$cs = $j->getCodestream();
+check("codestream main header", array('SOC', 'SIZ', 'CAP', 'COD', 'COC', 'QCD', 'QCC', 'RGN', 'POC', 'TLM', 'CRG', 'PPM', '0xFF6F', 'COM', 'COM'),
+      markerNames($cs->mainHeader));
+$h = array();
+foreach ($cs->mainHeader as $m) {
+    $h[$m['name']][] = $m;
+}
+check("SIZ", array('Rsiz' => 0, 'Xsiz' => 5, 'Ysiz' => 3, 'XOsiz' => 0, 'YOsiz' => 0, 'XTsiz' => 3, 'YTsiz' => 3,
+                   'XTOsiz' => 0, 'YTOsiz' => 0, 'Csiz' => 3,
+                   'Components' => array(array('Ssiz' => 7, 'XRsiz' => 1, 'YRsiz' => 1), array('Ssiz' => 7, 'XRsiz' => 1, 'YRsiz' => 1),
+                                         array('Ssiz' => 0x87, 'XRsiz' => 2, 'YRsiz' => 2))), $h['SIZ'][0]['fields']);
+check("CAP", array('Pcap' => 0x00020000, 'Ccap' => array(3)), $h['CAP'][0]['fields']);
+check("COD", array('Scod' => 7, 'ProgressionOrder' => 2, 'Layers' => 2, 'MCT' => 1, 'Levels' => 1, 'xcb' => 3, 'ycb' => 2,
+                   'CodeBlockStyle' => 0, 'Transformation' => 1,
+                   'PrecinctSizes' => array(array('PPx' => 5, 'PPy' => 6), array('PPx' => 7, 'PPy' => 8))), $h['COD'][0]['fields']);
+check("COC", array('Ccoc' => 2, 'Scoc' => 0, 'Levels' => 0, 'xcb' => 4, 'ycb' => 4, 'CodeBlockStyle' => 0x40, 'Transformation' => 0),
+      $h['COC'][0]['fields']);
+check("QCD", array('Style' => 2, 'GuardBits' => 2, 'StepSizes' => array(array('Exponent' => 8, 'Mantissa' => 1000),
+      array('Exponent' => 9, 'Mantissa' => 0), array('Exponent' => 9, 'Mantissa' => 2047), array('Exponent' => 10, 'Mantissa' => 5))),
+      $h['QCD'][0]['fields']);
+check("QCC", array('Cqcc' => 1, 'Style' => 0, 'GuardBits' => 1, 'StepSizes' => array(array('Exponent' => 9), array('Exponent' => 10),
+      array('Exponent' => 10), array('Exponent' => 11))), $h['QCC'][0]['fields']);
+check("RGN", array('Crgn' => 2, 'Srgn' => 0, 'SPrgn' => 5), $h['RGN'][0]['fields']);
+check("POC", array('Changes' => array(array('RSpoc' => 0, 'CSpoc' => 0, 'LYEpoc' => 1, 'REpoc' => 2, 'CEpoc' => 3, 'Ppoc' => 1))),
+      $h['POC'][0]['fields']);
+$tpLengths = array();
+foreach ($cs->tileParts as $i => $tp) {
+    $tpLengths[] = (isset($cs->tileParts[$i + 1]) ? $cs->tileParts[$i + 1]['offset'] : $jp2c->offset + $jp2c->length - 2) - $tp['offset'];
+}
+check("TLM (lengths of the tile-parts)", array('Ztlm' => 0, 'Stlm' => 0x50,
+      'TileParts' => array(array('Ttlm' => 0, 'Ptlm' => $tpLengths[0]), array('Ttlm' => 0, 'Ptlm' => $tpLengths[1]),
+                           array('Ttlm' => 1, 'Ptlm' => $tpLengths[2]))), $h['TLM'][0]['fields']);
+check("CRG", array('Components' => array(array('Xcrg' => 0, 'Ycrg' => 0), array('Xcrg' => 32768, 'Ycrg' => 0),
+                                         array('Xcrg' => 0, 'Ycrg' => 32768))), $h['CRG'][0]['fields']);
+check("PPM and unknown marker kept as bytes", array(array(0xFF60, "\x00rawppm", null), array(0xFF6F, "\x01\x02\x03", null)),
+      array(array($h['PPM'][0]['marker'], $h['PPM'][0]['data'], $h['PPM'][0]['fields']),
+            array($h['0xFF6F'][0]['marker'], $h['0xFF6F'][0]['data'], $h['0xFF6F'][0]['fields'])));
+check("COM", array(array('Rcom' => 1, 'Ccom' => 'synthetic codestream'), array('Rcom' => 0, 'Ccom' => "\x01\x02\x03")),
+      array($h['COM'][0]['fields'], $h['COM'][1]['fields']));
+check("comments", array('synthetic codestream', "\x01\x02\x03"), $cs->getComments());
+check("tile-parts", array(array('SOT', 'PLT', 'SOD'), array('SOT', 'COD', 'COM', 'SOD'), array('SOT', 'SOD')),
+      array_map(function ($tp) { return markerNames($tp['markers']); }, $cs->tileParts));
+check("tile-part SOT", array(array('Isot' => 0, 'Psot' => $tpLengths[0], 'TPsot' => 0, 'TNsot' => 2),
+                             array('Isot' => 0, 'Psot' => $tpLengths[1], 'TPsot' => 1, 'TNsot' => 2),
+                             array('Isot' => 1, 'Psot' => 0, 'TPsot' => 0, 'TNsot' => 1)),
+      array_map(function ($tp) { return $tp['markers'][0]['fields']; }, $cs->tileParts));
+check("tile-part data", array(dummyBitstream(9, 1), dummyBitstream(4, 2), dummyBitstream(7, 3)),
+      array_map(function ($tp) { return $tp['data']; }, $cs->tileParts));
+check("tile-part header markers", array("\x00\x05\x06", array('Rcom' => 1, 'Ccom' => 'tile comment'), 1),
+      array($cs->tileParts[0]['markers'][1]['data'], $cs->tileParts[1]['markers'][2]['fields'],
+            $cs->tileParts[1]['markers'][1]['fields']['Layers']));
+check("EOC", array(true, ''), array($cs->eoc, $cs->trailing));
+
+check("full.jp2 info", array('Format' => 'JP2', 'Compatibility' => 'jp2 ,jpx ', 'ColourSpace' => 'sRGB', 'Palette' => '2 entries',
+      'Alpha' => 'opacity', 'CaptureResolution' => '100.00x100.00 dpi',
+      'DisplayResolution' => sprintf('%.2fx%.2f dpi', 11811 / 10 * 0.0254, 11810 * 0.0254),
+      'OtherBoxes' => 'xml ,uuid,uinf,free', 'Profile' => '0x0000', 'Width' => 5, 'Height' => 3,
+      'Components' => array(array('Depth' => 8, 'Signed' => 0, 'XRsiz' => 1, 'YRsiz' => 1), array('Depth' => 8, 'Signed' => 0, 'XRsiz' => 1, 'YRsiz' => 1),
+                            array('Depth' => 8, 'Signed' => 1, 'XRsiz' => 2, 'YRsiz' => 2)),
+      'TileWidth' => 3, 'TileHeight' => 3, 'Tiles' => 2, 'Progression' => 'RPCL', 'Layers' => 2, 'MCT' => 1, 'Levels' => 1,
+      'CodeBlock' => '32x16', 'Wavelet' => '5-3 reversible', 'SOP' => 1, 'EPH' => 1, 'Quantization' => 'scalar expounded',
+      'TileParts' => 3, 'Comments' => array('synthetic codestream', "\x01\x02\x03")), $j->getInfo());
+
+// xlbox.jp2, raw.j2k
+$j = parseJ2(file_get_contents("$dataDir/xlbox.jp2"));
+check("xlbox.jp2", array(array(), array('jP  ', 'ftyp', array('jp2h' => array('ihdr', 'colr')), 'jp2c'), array(8, 16, 16, 8),
+                         array(false, false, false, true), rawCodestream()),
+      array($j->warnings, boxTree($j->boxes), array_map(function ($b) { return $b->headerLength; }, $j->boxes),
+            array_map(function ($b) { return $b->lboxZero; }, $j->boxes), $j->find('jp2c')->data));
+$info = $j->getInfo();
+check("xlbox.jp2 info", array('JP2', 'greyscale', 4, 2, 'scalar derived', 1, array('raw j2k')),
+      array($info['Format'], $info['ColourSpace'], $info['Width'], $info['Height'], $info['Quantization'], $info['TileParts'], $info['Comments']));
+$j = parseJ2(file_get_contents("$dataDir/raw.j2k"));
+$cs = $j->getCodestream();
+check("raw.j2k", array(false, array(), array('SOC', 'SIZ', 'COD', 'QCD', 'COM'), 1, true,
+                       array('Style' => 1, 'GuardBits' => 1, 'StepSizes' => array(array('Exponent' => 13, 'Mantissa' => 100))),
+                       array('Ssiz' => 11, 'XRsiz' => 1, 'YRsiz' => 1), dummyBitstream(11, 4)),
+      array($j->isJP2(), $cs->warnings, markerNames($cs->mainHeader), count($cs->tileParts), $cs->eoc,
+            $cs->getMarker('QCD')['fields'], $cs->getMarker('SIZ')['fields']['Components'][0], $cs->tileParts[0]['data']));
+$info = $j->getInfo();
+check("raw.j2k info", array('J2K (codestream)', 'LRCP', '9-7 irreversible', '16x16', 2, array(array('Depth' => 12, 'Signed' => 0, 'XRsiz' => 1, 'YRsiz' => 1))),
+      array($info['Format'], $info['Progression'], $info['Wavelet'], $info['CodeBlock'], $info['Levels'], $info['Components']));
+check("raw.j2k no boxes", array(array(), null, null), array($j->findAll('jp2h/colr'), $j->find('jp2h'), $j->getICCProfile()));
+
+// build(): byte-identical, also when made from fields
+foreach ($validFiles as $file) {
+    $data = file_get_contents("$dataDir/$file");
+    $j = parseJ2($data);
+    check("$file build identical", md5($data), md5($j->build()));
+    dropData($j);
+    check("$file build from fields identical", md5($data), md5($j->build()));
+}
+
+// edit
+$j = parseJ2($full);
+$cs = $j->getCodestream();
+check("removeComments", 2, $cs->removeComments());
+$cs->addComment('added');
+$cs->addComment("\x00\xFF", 0);
+$cs->tileParts[0]['markers'] = array_merge(array_slice($cs->tileParts[0]['markers'], 0, 2),
+    array(array('marker' => 0xFF64, 'name' => 'COM', 'offset' => null, 'data' => null, 'fields' => array('Rcom' => 1, 'Ccom' => 'tp'))),
+    array_slice($cs->tileParts[0]['markers'], 2));
+$j->setEnumColourSpace(17);
+$j2 = parseJ2($j->build());
+$cs2 = $j2->getCodestream();
+check("edit comments", array('added', "\x00\xFF"), $cs2->getComments());
+check("edit tile-part header (Psot follows, Psot 0 kept)", array(array('SOT', 'PLT', 'COM', 'SOD'), $tpLengths[0] + 8, $tpLengths[1], 0,
+                                                                  dummyBitstream(9, 1)),
+      array(markerNames($cs2->tileParts[0]['markers']), $cs2->tileParts[0]['markers'][0]['fields']['Psot'],
+            $cs2->tileParts[1]['markers'][0]['fields']['Psot'], $cs2->tileParts[2]['markers'][0]['fields']['Psot'], $cs2->tileParts[0]['data']));
+check("edit colr", array(array('METH' => 1, 'PREC' => 0, 'APPROX' => 0, 'EnumCS' => 17), $icc, array(), array()),
+      array($j2->find('jp2h/colr')->fields, $j2->getICCProfile(), $j2->warnings, $cs2->warnings));
+$newICC = str_repeat("\x02", 132);
+$j2->setICCProfile($newICC, 3);
+$j3 = parseJ2($j2->build());
+check("edit setICCProfile", array(array('METH' => 3, 'PREC' => 0, 'APPROX' => 0, 'ICC' => $newICC), $newICC, 2),
+      array($j3->find('jp2h/colr')->fields, $j3->getICCProfile(), count($j3->findAll('jp2h/colr'))));
+$j = parseJ2(file_get_contents("$dataDir/raw.j2k"));
+checkThrows("setColr without jp2h", '/^IO_JPEG2000_Exception: no jp2h box$/', function () use ($j) { $j->setEnumColourSpace(16); });
+$j->getCodestream()->addComment('more');
+check("raw.j2k add comment", array('raw j2k', 'more'), parseJ2($j->build())->getCodestream()->getComments());
+$wrapped = IO_JPEG2000::buildJP2FromCodestream(file_get_contents("$dataDir/raw.j2k"), array('icc' => $newICC));
+$j = parseJ2($wrapped);
+check("buildJP2FromCodestream", array(array(), array('jP  ', 'ftyp', array('jp2h' => array('ihdr', 'colr')), 'jp2c'),
+                                      array('HEIGHT' => 2, 'WIDTH' => 4, 'NC' => 1, 'BPC' => 11, 'C' => 7, 'UnkC' => 0, 'IPR' => 0),
+                                      $newICC, 2, rawCodestream()),
+      array($j->warnings, boxTree($j->boxes), $j->find('jp2h/ihdr')->fields, $j->getICCProfile(),
+            $j->find('jp2h/colr')->fields['METH'], $j->find('jp2c')->data));
+$wrapped = IO_JPEG2000::buildJP2FromCodestream(fullCodestream(), array('alpha' => true));
+$j = parseJ2($wrapped);
+check("buildJP2FromCodestream bpcc, alpha", array(0xFF, array(7, 7, 0x87), 16,
+                                                  array(array('Cn' => 0, 'Typ' => 0, 'Asoc' => 1), array('Cn' => 1, 'Typ' => 0, 'Asoc' => 2),
+                                                        array('Cn' => 2, 'Typ' => 1, 'Asoc' => 0))),
+      array($j->find('jp2h/ihdr')->fields['BPC'], $j->find('jp2h/bpcc')->fields['BPC'], $j->find('jp2h/colr')->fields['EnumCS'],
+            $j->find('jp2h/cdef')->fields['Channels']));
+
+// dump(): no warnings / notices
+$warnings = array();
+set_error_handler(function ($errno, $errstr, $errfile, $errline) use (&$warnings) {
+    $warnings []= "$errstr ($errfile:$errline)";
+    return true;
+});
+$dumps = array();
+foreach (array_merge($validFiles, array('truncated.jp2')) as $file) {
+    foreach (array(array(), array('hexdump' => true), array('verbose' => true)) as $opts) {
+        list($out, $err) = dumpJ2(parseJ2(file_get_contents("$dataDir/$file")), $opts);
+        $dumps[$file][json_encode($opts)] = $out;
+        check("$file dump ".json_encode($opts), array(null, true), array($err, strlen($out) > 0));
+    }
+}
+restore_error_handler();
+check("dump no warnings", array(), $warnings);
+$out = $dumps['full.jp2']['[]'];
+foreach (array("Box:jP   offset:0 length:12\n    Signature:0x0D0A870A\n",
+               "    BR:jp2  MinV:0 CL:jp2 ,jpx \n",
+               "        HEIGHT:3 WIDTH:5 NC:3 BPC:255(varies) C:7 UnkC:0 IPR:1\n",
+               "        BPC:7,7,135\n",
+               "        METH:1 PREC:0 APPROX:0 EnumCS:16(sRGB)\n",
+               "        METH:2 PREC:-1 APPROX:1 ICC:128 bytes (mntr RGB )\n",
+               "        NE:2 NPC:2 B:7,143\n",
+               "        (CMP:0 MTYP:1 PCOL:0) (CMP:0 MTYP:1 PCOL:1) (CMP:1 MTYP:0 PCOL:0)\n",
+               "        (Cn:0 Typ:colour Asoc:1) (Cn:1 Typ:colour Asoc:2) (Cn:2 Typ:opacity Asoc:0)\n",
+               "            VR:3937/1e0 HR:7874/2e0 (100.00x100.00 dpi)\n",
+               "    UUID:$uuid Data:9 bytes\n",
+               "        VERS:0 FLAG:1 LOC:http://example.com/\n",
+               "Box:free offset:474 length:19\nBox:jp2c ",
+               "        [2] depth:8 signed XRsiz:2 YRsiz:2\n",
+               "        Scod:7 (precincts:1 SOP:1 EPH:1) Progression:RPCL Layers:2 MCT:1\n",
+               "        Levels:1 CodeBlock:32x16 CodeBlockStyle:0x00 Transformation:1 (5-3 reversible)\n",
+               "        Precincts: 32x64 128x256\n",
+               "        Levels:0 CodeBlock:64x64 CodeBlockStyle:0x40 Transformation:0 (9-7 irreversible)\n",
+               "        StepSizes(exponent/mantissa): 8/1000 9/0 9/2047 10/5\n",
+               "        StepSizes(exponent): 9 10 10 11\n",
+               "        Ztlm:0 Stlm:0x50\n",
+               "    0xFF6F(0xFF6F) offset:",
+               "        Rcom:1 synthetic codestream\n",
+               "        Rcom:0 (3 bytes)\n",
+               "            Isot:1 Psot:0 TPsot:0 TNsot:1\n",
+               "        (bitstream 7 bytes)\n    EOC(0xFFD9)\n") as $line) {
+    check("full.jp2 dump has ".json_encode($line), 1, substr_count($out, $line));
+}
+check("full.jp2 dump -v prints xml", 1, substr_count($dumps['full.jp2']['{"verbose":true}'], "    XML:25 bytes\n<?xml version=\"1.0\"?><x/>\n"));
+check("xlbox.jp2 dump", array(1, 2, 1), array(substr_count($dumps['xlbox.jp2']['[]'], "Box:ftyp offset:12 length:28 (XLBox)\n"),
+                                              substr_count($dumps['xlbox.jp2']['[]'], " (XLBox)\n"),
+                                              substr_count($dumps['xlbox.jp2']['[]'], " (LBox:0)\n")));
+check("raw.j2k dump", 0, strpos($dumps['raw.j2k']['[]'], "SOC(0xFF4F) offset:0\nSIZ(0xFF51) offset:2 length:41\n"));
+check("hexdump", 1, preg_match('/^0x00000000 +0d 0a 87 0a +/m', $dumps['full.jp2']['{"hexdump":true}']));
+
+// broken input
+$j = parseJ2($full);
+$jp2cOffset = $j->find('jp2c')->offset;
+$j = parseJ2(file_get_contents("$dataDir/truncated.jp2"));
+$cutAt = filesize("$dataDir/truncated.jp2");
+check("truncated.jp2 warnings", array(array("jp2c box at offset:$jp2cOffset truncated (length:".(strlen(fullCodestream()) + 8)." > ".($cutAt - $jp2cOffset).")"),
+                                      array("tile-part at offset:".($jp2cOffset + 8 + strpos(fullCodestream(), "\xFF\x90"))." truncated (Psot:{$tpLengths[0]})",
+                                            "no EOC marker"), true),
+      array($j->warnings, $j->getCodestream()->warnings, $j->find('jp2c')->truncated));
+check("truncated.jp2 dump has warnings", 3, substr_count($dumps['truncated.jp2']['[]'], "Warning: "));
+checkThrows("truncated.j2k", '/^IO_Bit_Exception: /', function () use ($dataDir) { parseJ2(file_get_contents("$dataDir/truncated.j2k")); });
+checkThrows("not JPEG 2000", '/^IO_JPEG2000_Exception: Not JPEG 2000 file/', function () { parseJ2("GIF89a"); });
+checkThrows("empty", '/^IO_JPEG2000_Exception: Not JPEG 2000 file/', function () { parseJ2(""); });
+$sig = substr($full, 0, 12);
+$j = parseJ2($sig.pack('N', 4).'ftyp');
+check("box length too short", array("stop parsing top level at offset:12 (ftyp box length:4 too short)"), $j->warnings);
+$data = $sig.jp2Box('jp2h', jp2Box('ihdr', pack('NNnCCCC', 3, 5, 3, 7, 7, 0, 0)."\0"));
+$j = parseJ2($data);
+check("box with extra bytes", array(array("ihdr box at offset:20 ihdr box has 1 extra bytes"), null, md5($data)),
+      array($j->warnings, $j->find('jp2h/ihdr')->fields, md5($j->build())));
+$raw = rawCodestream();
+$sotPos = strpos($raw, "\xFF\x90");
+$j = parseJ2(substr_replace($raw, pack('N', 5), $sotPos + 6, 4)); // Psot shorter than the tile-part header
+check("Psot too short", array("tile-part at offset:$sotPos broken (Psot:5 shorter than the tile-part header)"), $j->getCodestream()->warnings);
+$j = parseJ2($sig.jp2Box('jp2c', "\xFF\x4F\xFF\x51\x00\x01"));
+check("jp2c with a broken codestream", array(array("jp2c box at offset:12 SIZ marker length:1 too short"), null),
+      array($j->warnings, $j->find('jp2c')->codestream));
+
+// every truncation of the files: no warnings, no hang; JP2 gives warnings instead of exceptions
+$code = <<<'CODE'
+require_once 'IO/JPEG2000.php';
+set_error_handler(function ($no, $str, $file, $line) { fwrite(STDERR, "WARNING: $str ($file:$line)\n"); return true; });
+$data = file_get_contents($argv[1]);
+$throws = array();
+for ($len = 0 ; $len < strlen($data) ; $len++) {
+    $j = new IO_JPEG2000();
+    try {
+        $j->parse(substr($data, 0, $len));
+    } catch (Exception $e) {
+        $throws[] = $len;
+        continue;
+    }
+    ob_start();
+    $j->dump(array('hexdump' => true, 'verbose' => true));
+    ob_end_clean();
+    // getInfo() warns for a pclr box whose fields could not be read, not checked here
+    $pclr = $j->find('jp2h/pclr');
+    if (is_null($pclr) || ! is_null($pclr->fields)) {
+        $j->getInfo();
+    }
+    $j->build();
+}
+echo "throws:".(count($throws) ? min($throws)."-".max($throws).":".count($throws) : "none")."\n";
+CODE;
+foreach ($validFiles as $file) {
+    list($status, $out, $err) = runPHP(array('-r', $code, "$dataDir/$file"));
+    check("$file truncations", array(0, '', 0), array($status, $err, substr_count($out, "WARNING")));
+    if (substr($file, -4) === '.jp2') {
+        check("$file truncations throw only before the signature ends", "throws:0-11:12\n", $out);
+    }
+}
+
+// sample/*.php
+$v = array();
+foreach ($validFiles as $file) {
+    $path = "$dataDir/$file";
+    foreach (array(array(), array('-h'), array('-v'), array('-h', '-v')) as $opts) {
+        list($status, $out, $err) = runPHP(array_merge(array('sample/jp2dump.php', '-f', $path), $opts));
+        check("jp2dump $file ".implode(' ', $opts), array(0, ''), array($status, $err));
+    }
+    list($status, $out, $err) = runPHP(array('sample/jp2dump.php', '-f', $path));
+    check("jp2dump $file output", array(0, $dumps[$file]['[]']), array($status, $out));
+    list($status, $out, $err) = runPHP(array('sample/jp2rebuild.php', $path));
+    check("jp2rebuild $file", array(0, '', md5_file($path)), array($status, $err, md5($out)));
+    list($status, $out, $err) = runPHP(array('sample/jp2info.php', $path));
+    check("jp2info $file", array(0, ''), array($status, $err));
+    $v[$file] = $out;
+    list($status, $out, $err) = runPHP(array('sample/jp2comment.php', '-f', $path));
+    check("jp2comment list $file", 0, $status);
+    $v["comment $file"] = $out;
+}
+check("jp2info full.jp2", 1, substr_count($v['full.jp2'], "Format: JP2\nCompatibility: jp2 ,jpx \nColourSpace: sRGB\nPalette: 2 entries\nAlpha: opacity\n"));
+check("jp2info components", 1, substr_count($v['full.jp2'], "Component[2]: depth:8 signed subsampling:2x2\n"));
+check("jp2info comment", 1, substr_count($v['full.jp2'], "Comment: synthetic codestream\n"));
+check("jp2info raw.j2k", 0, strpos($v['raw.j2k'], "Format: J2K (codestream)\nProfile: 0x0000\nWidth: 4\nHeight: 2\n"));
+check("jp2comment list", array("synthetic codestream\n\x01\x02\x03\n", "raw j2k\n"), array($v['comment full.jp2'], $v['comment raw.j2k']));
+list($status, $out, $err) = runPHP(array('sample/jp2info.php', "$dataDir/truncated.jp2"));
+check("jp2info truncated.jp2", array(0, '', 3), array($status, $err, substr_count($out, "Warning: ")));
+list($status, $out, $err) = runPHP(array('sample/jp2comment.php', '-f', "$dataDir/full.jp2", '-d', '-a', 'new comment'));
+check("jp2comment -d -a", array(0, '', array('new comment')), array($status, $err, parseJ2($out)->getCodestream()->getComments()));
+list($status, $out, $err) = runPHP(array('sample/jp2extract.php', '-f', "$dataDir/full.jp2", '-c'));
+check("jp2extract -c", array(0, '', md5(fullCodestream())), array($status, $err, md5($out)));
+list($status, $out, $err) = runPHP(array('sample/jp2extract.php', '-f', "$dataDir/full.jp2", '-i'));
+check("jp2extract -i", array(0, '', md5($icc)), array($status, $err, md5($out)));
+list($status, $out, $err) = runPHP(array('sample/jp2extract.php', '-f', "$dataDir/xlbox.jp2", '-i'));
+check("jp2extract -i without ICC", array(1, "Error: no ICC profile\n"), array($status, $err));
+list($status, $out, $err) = runPHP(array('sample/jp2colr.php', '-f', "$dataDir/xlbox.jp2", '-e', '18'));
+check("jp2colr -e", array(0, '', array('METH' => 1, 'PREC' => 0, 'APPROX' => 0, 'EnumCS' => 18)),
+      array($status, $err, parseJ2($out)->find('jp2h/colr')->fields));
+$iccFile = tempnam(sys_get_temp_dir(), 'iojp2');
+file_put_contents($iccFile, $newICC);
+register_shutdown_function('unlink', $iccFile);
+list($status, $out, $err) = runPHP(array('sample/jp2colr.php', '-f', "$dataDir/xlbox.jp2", '-i', $iccFile));
+check("jp2colr -i", array(0, '', $newICC, 2), array($status, $err, parseJ2($out)->getICCProfile(), parseJ2($out)->find('jp2h/colr')->fields['METH']));
+list($status, $out, $err) = runPHP(array('sample/jp2wrap.php', '-f', "$dataDir/raw.j2k"));
+$j = parseJ2($out);
+check("jp2wrap", array(0, '', 17, rawCodestream()), array($status, $err, $j->find('jp2h/colr')->fields['EnumCS'], $j->find('jp2c')->data));
+list($status, $out, $err) = runPHP(array('sample/jp2wrap.php', '-f', "$dataDir/raw.j2k", '-i', $iccFile, '-a'));
+$j = parseJ2($out);
+check("jp2wrap -i -a", array(0, '', $newICC, array(array('Cn' => 0, 'Typ' => 1, 'Asoc' => 0))),
+      array($status, $err, $j->getICCProfile(), $j->find('jp2h/cdef')->fields['Channels']));
+foreach (array('jp2dump.php', 'jp2colr.php', 'jp2comment.php', 'jp2extract.php', 'jp2info.php', 'jp2rebuild.php', 'jp2wrap.php') as $sample) {
+    list($status, $out, $err) = runPHP(array("sample/$sample"));
+    check("$sample usage", array(1, '', 1), array($status, $out, substr_count($err, "Usage: php $sample")));
+}
+
 echo "passed: $passed, failed: $failed".PHP_EOL;
 exit($failed ? 1 : 0);
